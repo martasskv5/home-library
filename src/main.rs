@@ -1,0 +1,1526 @@
+//! Self-hosted physical book catalog with ISBN lookup and SQLite persistence.
+
+mod db;
+mod isbn;
+mod lookup;
+mod openlibrary;
+mod parser;
+mod source;
+mod web;
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query as QueryParams, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use db::{
+    BookSort, CreateLocationOutcome, Db, FieldValue, InsertOutcome, Location, NewBook,
+    RenameLocationOutcome, clean_location_name,
+};
+use isbn::normalize_to_isbn13;
+use lookup::{IsbnLookup, LookupError, LookupMetadata, MetadataService};
+use source::SITE;
+
+const DEFAULT_DATABASE_PATH: &str = "/data/books.db";
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(17);
+
+#[derive(Clone)]
+struct AppState<L: IsbnLookup> {
+    db: Db,
+    lookup: Arc<L>,
+}
+
+#[tokio::main]
+async fn main() {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8080);
+    let database_path = std::env::var("DATABASE_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DATABASE_PATH.to_string());
+    let site = std::env::var("DATABAZEKNIH_SITE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| SITE.to_string());
+    let openlibrary_site = std::env::var("OPENLIBRARY_SITE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| openlibrary::OPEN_LIBRARY_SITE.to_string());
+
+    let db = Db::open(&database_path).unwrap_or_else(|error| {
+        eprintln!("[home-library] could not open database {database_path}: {error}");
+        std::process::exit(1);
+    });
+    let lookup = MetadataService::new(&site, &openlibrary_site);
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .expect("could not bind the port");
+    eprintln!("[home-library] listening on :{port} database={database_path}");
+    axum::serve(listener, routes(db, lookup))
+        .await
+        .expect("server stopped");
+}
+
+fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
+    Router::new()
+        .route("/", get(web::index))
+        .route("/assets/styles.css", get(web::styles))
+        .route("/assets/app.js", get(web::app_js))
+        .route("/assets/html5-qrcode.min.js", get(web::html5_qrcode))
+        .route("/healthz", get(healthz))
+        .route("/api/lookup", get(api_lookup::<L>))
+        .route(
+            "/api/books",
+            get(api_list_books::<L>).post(api_create_book::<L>),
+        )
+        .route(
+            "/api/books/{id}",
+            axum::routing::patch(api_patch_book::<L>).delete(api_delete_book::<L>),
+        )
+        .route(
+            "/api/locations",
+            get(api_list_locations::<L>).post(api_create_location::<L>),
+        )
+        .route(
+            "/api/locations/{id}",
+            axum::routing::patch(api_rename_location::<L>).delete(api_delete_location::<L>),
+        )
+        .route("/api/export.csv", get(api_export_csv::<L>))
+        .with_state(Arc::new(AppState {
+            db,
+            lookup: Arc::new(lookup),
+        }))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LookupParams {
+    isbn: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LookupResponse {
+    #[serde(flatten)]
+    metadata: LookupMetadata,
+    already_owned_count: i64,
+}
+
+async fn api_lookup<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    QueryParams(params): QueryParams<LookupParams>,
+) -> Response {
+    let Some(raw_isbn) = params.isbn else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_isbn",
+            "Missing ISBN. Enter an ISBN-10 or ISBN-13.",
+        );
+    };
+    let isbn13 = match normalize_to_isbn13(&raw_isbn) {
+        Ok(isbn13) => isbn13,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_isbn",
+                "Invalid ISBN. Check the digits and try again (ISBN-10 or ISBN-13).",
+            );
+        }
+    };
+
+    let result = match tokio::time::timeout(LOOKUP_TIMEOUT, app.lookup.lookup_isbn(&isbn13)).await {
+        Ok(result) => result,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "lookup_failed",
+                "Metadata lookup timed out. The metadata sites may be slow or unreachable; please try again.",
+            );
+        }
+    };
+
+    match result {
+        Ok(Some(metadata)) => {
+            let already_owned_count = match app.db.count_by_isbn(&isbn13) {
+                Ok(count) => count,
+                Err(error) => return database_error(error),
+            };
+            Json(LookupResponse {
+                metadata,
+                already_owned_count,
+            })
+            .into_response()
+        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "isbn_not_found",
+            "No metadata was found for this ISBN in Databáze knih or Open Library. You can add the book manually.",
+        ),
+        Err(LookupError::RateLimited {
+            retry_after_seconds,
+        }) => rate_limit_error(retry_after_seconds),
+        Err(LookupError::Failed(detail)) => {
+            eprintln!("[home-library] metadata lookup failed: {detail}");
+            api_error(
+                StatusCode::BAD_GATEWAY,
+                "lookup_failed",
+                &format!(
+                    "Could not fetch metadata from Databáze knih or Open Library; the request failed or the site returned an unexpected page. Please try again. ({detail})"
+                ),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BooksParams {
+    q: Option<String>,
+    location: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+const MAX_BOOKS_PAGE_SIZE: usize = 100;
+
+async fn api_list_books<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    QueryParams(params): QueryParams<BooksParams>,
+) -> Response {
+    let location = params
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let limit = match params.limit {
+        Some(limit) if !(1..=MAX_BOOKS_PAGE_SIZE).contains(&limit) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("limit must be between 1 and {MAX_BOOKS_PAGE_SIZE}."),
+            );
+        }
+        other => other,
+    };
+    let sort = match params.sort.as_deref().map(str::trim) {
+        None | Some("") => BookSort::Newest,
+        Some(value) => match BookSort::parse(value) {
+            Some(sort) => sort,
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "sort must be one of newest, title, author, or year.",
+                );
+            }
+        },
+    };
+    let offset = params.offset.unwrap_or(0);
+    let (books, total) =
+        match app
+            .db
+            .list_books_page(params.q.as_deref(), location, sort, limit, offset)
+        {
+            Ok(result) => result,
+            Err(error) => return database_error(error),
+        };
+    let locations = match app.db.locations() {
+        Ok(locations) => locations,
+        Err(error) => return database_error(error),
+    };
+    Json(json!({ "books": books, "locations": locations, "total": total })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewBookRequest {
+    #[serde(default, alias = "isbn")]
+    isbn13: Option<String>,
+    #[serde(default)]
+    source_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    subtitle: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    authors: Vec<String>,
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default, alias = "published_year")]
+    published_year: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    pages: Option<u32>,
+    #[serde(default)]
+    rating: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    genres: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, alias = "cover_url")]
+    cover_url: Option<String>,
+    #[serde(default, alias = "source_url")]
+    source_url: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    confirm_duplicate: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateParams {
+    #[serde(default, alias = "confirmDuplicate")]
+    confirm_duplicate: bool,
+}
+
+mod string_list {
+    use serde::de::Error as DeError;
+    use serde::{Deserialize, Deserializer};
+    use serde_json::Value;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Option::<Value>::deserialize(deserializer)?;
+        value_to_list(value).map_err(D::Error::custom)
+    }
+
+    pub fn value_to_list(value: Option<Value>) -> Result<Vec<String>, String> {
+        match value {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(text)) => Ok(split_text(&text)),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err("list entries must be strings".into());
+                    };
+                    let text = text.trim();
+                    if !text.is_empty() && !out.iter().any(|existing| existing == text) {
+                        out.push(text.to_string());
+                    }
+                }
+                Ok(out)
+            }
+            Some(_) => Err("expected a string or an array of strings".into()),
+        }
+    }
+
+    fn split_text(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for part in text.split([',', ';']) {
+            let part = part.trim();
+            if !part.is_empty() && !out.iter().any(|existing| existing == part) {
+                out.push(part.to_string());
+            }
+        }
+        out
+    }
+}
+
+use string_list::deserialize as deserialize_string_list;
+
+async fn api_create_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    QueryParams(params): QueryParams<CreateParams>,
+    payload: Result<Json<NewBookRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+
+    let confirmed = request.confirm_duplicate || params.confirm_duplicate;
+    let mut new_book = match validate_new_book(request) {
+        Ok(book) => book,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", &message),
+    };
+    if let Some(raw_location) = new_book.location.take() {
+        match canonical_book_location(&app.db, &raw_location) {
+            Ok(location) => new_book.location = Some(location),
+            Err(response) => return response,
+        }
+    }
+
+    match app.db.insert_book_checked(&new_book, confirmed) {
+        Ok(InsertOutcome::Inserted(book)) => {
+            let mut response = (StatusCode::CREATED, Json(book.clone())).into_response();
+            if let Ok(location) = HeaderValue::from_str(&format!("/api/books/{}", book.id)) {
+                response.headers_mut().insert(header::LOCATION, location);
+            }
+            response
+        }
+        Ok(InsertOutcome::Duplicate(owned)) => duplicate_error(owned),
+        Err(error) => database_error(error),
+    }
+}
+
+fn validate_new_book(request: NewBookRequest) -> Result<NewBook, String> {
+    let raw_isbn = request
+        .isbn13
+        .ok_or_else(|| "isbn13 is required".to_string())?;
+    let isbn13 = normalize_to_isbn13(&raw_isbn)
+        .map_err(|_| "Invalid ISBN. Use a valid ISBN-10 or ISBN-13.".to_string())?;
+    let title = clean_required(request.title, "title is required")?;
+    if let Some(rating) = request.rating {
+        if !rating.is_finite() || !(0.0..=5.0).contains(&rating) {
+            return Err("rating must be between 0 and 5".into());
+        }
+    }
+    if request.pages == Some(0) {
+        return Err("pages must be a positive integer".into());
+    }
+
+    Ok(NewBook {
+        isbn13,
+        source_id: clean_optional(request.source_id),
+        title,
+        subtitle: clean_optional(request.subtitle),
+        authors: clean_list(request.authors),
+        publisher: clean_optional(request.publisher),
+        published_year: clean_optional(request.published_year),
+        language: clean_optional(request.language),
+        pages: request.pages,
+        rating: request.rating,
+        genres: clean_list(request.genres),
+        description: clean_optional(request.description),
+        cover_url: clean_optional(request.cover_url),
+        source_url: clean_optional(request.source_url),
+        location: clean_optional(request.location),
+    })
+}
+
+async fn api_patch_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+    let Some(object) = body.as_object() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object of fields to update.",
+        );
+    };
+    let mut updates = match parse_patch(object) {
+        Ok(updates) => updates,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", &message),
+    };
+    for (column, value) in &mut updates {
+        if *column == "location" {
+            if let FieldValue::Text(raw_location) = value {
+                match canonical_book_location(&app.db, raw_location) {
+                    Ok(location) => *value = FieldValue::Text(location),
+                    Err(response) => return response,
+                }
+            }
+        }
+    }
+
+    match app.db.update_book(id, &updates) {
+        Ok(Some(book)) => Json(book).into_response(),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => database_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LocationRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn api_list_locations<L: IsbnLookup>(State(app): State<Arc<AppState<L>>>) -> Response {
+    match app.db.list_locations() {
+        Ok(locations) => Json(json!({ "locations": locations })).into_response(),
+        Err(error) => database_error(error),
+    }
+}
+
+async fn api_create_location<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    payload: Result<Json<LocationRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+    let Some(raw_name) = request.name else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_location",
+            "Location name is required.",
+        );
+    };
+    let cleaned = match clean_location_name(&raw_name) {
+        Ok(name) => name,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_location", &message);
+        }
+    };
+    match app.db.create_location(&cleaned) {
+        Ok(CreateLocationOutcome::Created(location)) => {
+            let mut response = (StatusCode::CREATED, Json(location.clone())).into_response();
+            if let Ok(path) = HeaderValue::from_str(&format!("/api/locations/{}", location.id)) {
+                response.headers_mut().insert(header::LOCATION, path);
+            }
+            response
+        }
+        Ok(CreateLocationOutcome::Duplicate(existing)) => duplicate_location_error(&existing),
+        Err(error) => database_error(error),
+    }
+}
+
+async fn api_rename_location<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+    payload: Result<Json<LocationRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+    let Some(raw_name) = request.name else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_location",
+            "Location name is required.",
+        );
+    };
+    let cleaned = match clean_location_name(&raw_name) {
+        Ok(name) => name,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_location", &message);
+        }
+    };
+    match app.db.rename_location(id, &cleaned) {
+        Ok(RenameLocationOutcome::Renamed(location)) => Json(location).into_response(),
+        Ok(RenameLocationOutcome::Duplicate(existing)) => duplicate_location_error(&existing),
+        Ok(RenameLocationOutcome::NotFound) => api_error(
+            StatusCode::NOT_FOUND,
+            "location_not_found",
+            "Location not found.",
+        ),
+        Err(error) => database_error(error),
+    }
+}
+
+async fn api_delete_location<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match app.db.delete_location(id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            "location_not_found",
+            "Location not found.",
+        ),
+        Err(error) => database_error(error),
+    }
+}
+
+/// Resolve a book's location against the managed list, rejecting unknown values so typos and
+/// case variants cannot enter the catalog through the API.
+fn canonical_book_location(db: &Db, raw_location: &str) -> Result<String, Response> {
+    let cleaned = clean_location_name(raw_location)
+        .map_err(|message| api_error(StatusCode::BAD_REQUEST, "invalid_location", &message))?;
+    match db.resolve_location_name(&cleaned) {
+        Ok(Some(location)) => Ok(location),
+        Ok(None) => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_location",
+            &format!(
+                "Location \"{cleaned}\" does not exist. Create it in Manage locations first or choose an existing location."
+            ),
+        )),
+        Err(error) => Err(database_error(error)),
+    }
+}
+
+fn duplicate_location_error(existing: &Location) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": format!("A location named \"{}\" already exists.", existing.name),
+            "code": "duplicate_location",
+            "location": existing,
+        })),
+    )
+        .into_response()
+}
+
+fn parse_patch(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Vec<(&'static str, FieldValue)>, String> {
+    if object.is_empty() {
+        return Err("No fields to update.".into());
+    }
+    let mut updates = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (key, value) in object {
+        let column = match key.as_str() {
+            "title" => "title",
+            "subtitle" => "subtitle",
+            "authors" => "authors",
+            "publisher" => "publisher",
+            "publishedYear" | "published_year" => "published_year",
+            "language" => "language",
+            "pages" => "pages",
+            "rating" => "rating",
+            "genres" => "genres",
+            "description" => "description",
+            "coverUrl" | "cover_url" => "cover_url",
+            "sourceUrl" | "source_url" => "source_url",
+            "sourceId" | "source_id" => "source_id",
+            "location" => "location",
+            "isbn13" | "isbn" | "id" | "createdAt" | "created_at" => {
+                return Err(format!("Field is not editable: {key}"));
+            }
+            _ => return Err(format!("Unknown field: {key}")),
+        };
+        if !seen.insert(column) {
+            return Err(format!("Field supplied more than once: {key}"));
+        }
+        let field = match column {
+            "title" => match value {
+                Value::String(text) if !text.trim().is_empty() => {
+                    FieldValue::Text(text.trim().to_string())
+                }
+                _ => return Err("title must be a non-empty string".into()),
+            },
+            "authors" => {
+                let list = match value {
+                    Value::Null => Vec::new(),
+                    other => string_list::value_to_list(Some(other.clone()))?,
+                };
+                FieldValue::Text(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+            }
+            "genres" => {
+                let list = match value {
+                    Value::Null => Vec::new(),
+                    other => string_list::value_to_list(Some(other.clone()))?,
+                };
+                if list.is_empty() {
+                    FieldValue::Null
+                } else {
+                    FieldValue::Text(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+                }
+            }
+            "pages" => match value {
+                Value::Null => FieldValue::Null,
+                Value::Number(number) => {
+                    let Some(pages) = number
+                        .as_u64()
+                        .filter(|pages| *pages > 0 && *pages <= u32::MAX as u64)
+                    else {
+                        return Err("pages must be a positive integer".into());
+                    };
+                    FieldValue::Integer(pages as i64)
+                }
+                _ => return Err("pages must be a positive integer".into()),
+            },
+            "rating" => match value {
+                Value::Null => FieldValue::Null,
+                Value::Number(number) => {
+                    let Some(rating) = number.as_f64().filter(|r| r.is_finite()) else {
+                        return Err("rating must be a number between 0 and 5".into());
+                    };
+                    if !(0.0..=5.0).contains(&rating) {
+                        return Err("rating must be a number between 0 and 5".into());
+                    }
+                    FieldValue::Real(rating)
+                }
+                _ => return Err("rating must be a number between 0 and 5".into()),
+            },
+            _ => match value {
+                Value::Null => FieldValue::Null,
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        FieldValue::Null
+                    } else {
+                        FieldValue::Text(trimmed.to_string())
+                    }
+                }
+                _ => return Err(format!("{key} must be a string or null")),
+            },
+        };
+        updates.push((column, field));
+    }
+    Ok(updates)
+}
+
+async fn api_delete_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match app.db.delete_book(id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => database_error(error),
+    }
+}
+
+async fn api_export_csv<L: IsbnLookup>(State(app): State<Arc<AppState<L>>>) -> Response {
+    match app.db.export_csv() {
+        Ok(csv) => {
+            let mut response = csv.into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            );
+            response.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"books.csv\""),
+            );
+            response
+        }
+        Err(error) => database_error(error),
+    }
+}
+
+fn clean_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+fn clean_required(value: Option<String>, message: &str) -> Result<String, String> {
+    clean_optional(value).ok_or_else(|| message.to_string())
+}
+
+fn clean_list(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !value.is_empty() && !out.iter().any(|existing| existing == value) {
+            out.push(value.to_string());
+        }
+    }
+    out
+}
+
+fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": message, "code": code }))).into_response()
+}
+
+fn rate_limit_error(retry_after_seconds: u64) -> Response {
+    let mut response = api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        &format!(
+            "The metadata site is rate limiting requests. Please wait {retry_after_seconds} seconds and try again."
+        ),
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn duplicate_error(owned: i64) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": format!("This ISBN is already in your library ({owned} existing cop{}). Confirm to add another copy.", if owned == 1 { "y" } else { "ies" }),
+            "code": "duplicate_isbn",
+            "alreadyOwnedCount": owned,
+        })),
+    )
+        .into_response()
+}
+
+fn database_error(error: rusqlite::Error) -> Response {
+    eprintln!("[home-library] database error: {error}");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "database_error",
+        "The catalog database could not complete this request.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::db::UNASSIGNED_FILTER;
+
+    #[derive(Clone)]
+    enum FakeResponse {
+        Book(LookupMetadata),
+        NotFound,
+        Failed,
+        RateLimited,
+    }
+
+    struct FakeLookup {
+        response: FakeResponse,
+    }
+
+    impl IsbnLookup for FakeLookup {
+        async fn lookup_isbn(&self, _: &str) -> Result<Option<LookupMetadata>, LookupError> {
+            match &self.response {
+                FakeResponse::Book(book) => Ok(Some(book.clone())),
+                FakeResponse::NotFound => Ok(None),
+                FakeResponse::Failed => Err(LookupError::Failed("simulated upstream block".into())),
+                FakeResponse::RateLimited => Err(LookupError::RateLimited {
+                    retry_after_seconds: 42,
+                }),
+            }
+        }
+    }
+
+    fn sample_metadata() -> LookupMetadata {
+        LookupMetadata {
+            isbn13: "9788055189376".into(),
+            title: "Tajný život kníh".into(),
+            subtitle: Some("Prečo knihy znamenajú viac než slová".into()),
+            authors: vec!["Tom Mole".into()],
+            publisher: Some("Ikar (SK)".into()),
+            published_year: Some("2023".into()),
+            language: Some("sk".into()),
+            pages: Some(240),
+            rating: Some(4.15),
+            genres: vec!["Literatúra".into()],
+            description: Some("Popis".into()),
+            cover_url: Some("https://example.test/cover.jpg".into()),
+            source_id: Some("528635".into()),
+            source_url: Some("https://www.databazeknih.cz/prehled-knihy/kniha-528635".into()),
+            source: "databazeknih".into(),
+        }
+    }
+
+    async fn request(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = app.oneshot(builder.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn json_body(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_ui_assets_health_and_bundled_scanner_fallback() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+        let (status, headers, body) = request(app.clone(), "GET", "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("/assets/app.js"));
+        assert!(html.contains("/assets/html5-qrcode.min.js"));
+
+        let (status, headers, body) = request(app.clone(), "GET", "/assets/app.js", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+        assert!(!body.is_empty());
+
+        let (status, headers, body) =
+            request(app.clone(), "GET", "/assets/html5-qrcode.min.js", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+        let scanner = String::from_utf8_lossy(&body);
+        assert!(scanner.contains("Html5Qrcode"));
+        assert!(scanner.len() > 100_000);
+
+        let (status, headers, body) = request(app, "GET", "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ok");
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_validates_isbn_and_flags_existing_copies() {
+        let db = Db::open_in_memory().unwrap();
+        let app = routes(
+            db.clone(),
+            FakeLookup {
+                response: FakeResponse::Book(sample_metadata()),
+            },
+        );
+
+        let (status, _, _) = request(app.clone(), "GET", "/api/lookup", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) =
+            request(app.clone(), "GET", "/api/lookup?isbn=not-an-isbn", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_isbn");
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            "/api/lookup?isbn=978-80-551-8937-6",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lookup = json_body(&body);
+        assert_eq!(lookup["title"], "Tajný život kníh");
+        assert_eq!(lookup["authors"][0], "Tom Mole");
+        assert_eq!(lookup["isbn13"], "9788055189376");
+        assert_eq!(lookup["alreadyOwnedCount"], 0);
+
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({
+                "isbn13": lookup["isbn13"],
+                "title": lookup["title"],
+                "authors": lookup["authors"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, _, body) = request(app, "GET", "/api/lookup?isbn=9788055189376", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["alreadyOwnedCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_maps_not_found_errors_and_throttling_without_empty_success() {
+        let not_found = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+        let (status, _, body) =
+            request(not_found, "GET", "/api/lookup?isbn=9788055189376", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&body)["code"], "isbn_not_found");
+
+        let failed = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::Failed,
+            },
+        );
+        let (status, _, body) =
+            request(failed, "GET", "/api/lookup?isbn=9788055189376", None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(json_body(&body)["code"], "lookup_failed");
+        assert!(
+            json_body(&body)["error"]
+                .as_str()
+                .unwrap()
+                .contains("Could not fetch")
+        );
+
+        let limited = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::RateLimited,
+            },
+        );
+        let (status, headers, body) =
+            request(limited, "GET", "/api/lookup?isbn=9788055189376", None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(headers[header::RETRY_AFTER], "42");
+        assert_eq!(json_body(&body)["code"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn book_api_crud_duplicate_confirmation_location_filter_and_csv() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::Book(sample_metadata()),
+            },
+        );
+        for name in ["Kitchen", "Living Room", "Bedroom"] {
+            let (status, _, _) = request(
+                app.clone(),
+                "POST",
+                "/api/locations",
+                Some(json!({ "name": name })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        let payload = json!({
+            "isbn13": "978-80-551-8937-6",
+            "title": "Tajný život kníh",
+            "subtitle": "Prečo knihy znamenajú viac než slová",
+            "authors": ["Tom Mole"],
+            "publisher": "Ikar (SK)",
+            "publishedYear": "2023",
+            "language": "sk",
+            "pages": 240,
+            "rating": 4.15,
+            "genres": ["Literatúra"],
+            "description": "Popis \"knihy\"",
+            "coverUrl": "https://example.test/cover.jpg",
+            "sourceId": "528635",
+            "sourceUrl": "https://www.databazeknih.cz/prehled-knihy/kniha-528635",
+            "location": "Kitchen",
+        });
+        let (status, headers, body) =
+            request(app.clone(), "POST", "/api/books", Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let first = json_body(&body);
+        let first_id = first["id"].as_i64().unwrap();
+        assert_eq!(first["isbn13"], "9788055189376");
+        assert_eq!(first["location"], "Kitchen");
+        assert_eq!(headers[header::LOCATION], format!("/api/books/{first_id}"));
+
+        // Duplicate ISBN requires explicit confirmation.
+        let (status, _, body) =
+            request(app.clone(), "POST", "/api/books", Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&body)["code"], "duplicate_isbn");
+        assert_eq!(json_body(&body)["alreadyOwnedCount"], 1);
+
+        let mut second_payload = payload.clone();
+        second_payload["location"] = json!(null);
+        second_payload["confirmDuplicate"] = json!(true);
+        let (status, _, body) =
+            request(app.clone(), "POST", "/api/books", Some(second_payload)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let second_id = json_body(&body)["id"].as_i64().unwrap();
+        assert_ne!(first_id, second_id);
+
+        // Another book in another location and with another author.
+        let other = json!({
+            "isbn13": "9780140328721",
+            "title": "Fantastic Mr. Fox",
+            "authors": "Roald Dahl",
+            "location": "Living Room",
+        });
+        let (status, _, body) = request(app.clone(), "POST", "/api/books", Some(other)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let third_id = json_body(&body)["id"].as_i64().unwrap();
+
+        let (status, _, body) = request(app.clone(), "GET", "/api/books", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = json_body(&body);
+        assert_eq!(listed["books"].as_array().unwrap().len(), 3);
+        assert_eq!(listed["books"][0]["id"], third_id);
+        assert_eq!(listed["locations"], json!(["Kitchen", "Living Room"]));
+        assert_eq!(listed["total"], 3);
+
+        let (status, _, body) =
+            request(app.clone(), "GET", "/api/books?limit=2&offset=0", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = json_body(&body);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["books"].as_array().unwrap().len(), 2);
+        assert_eq!(page["books"][0]["id"], third_id);
+
+        let (status, _, body) =
+            request(app.clone(), "GET", "/api/books?limit=2&offset=2", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = json_body(&body);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["books"].as_array().unwrap().len(), 1);
+        assert_eq!(page["books"][0]["id"], first_id);
+
+        let (status, _, body) = request(app.clone(), "GET", "/api/books?limit=0", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_request");
+
+        let (status, _, body) =
+            request(app.clone(), "GET", "/api/books?sort=title&limit=1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let sorted = json_body(&body);
+        assert_eq!(sorted["total"], 3);
+        assert_eq!(sorted["books"][0]["title"], "Fantastic Mr. Fox");
+
+        let (status, _, body) =
+            request(app.clone(), "GET", "/api/books?sort=author&limit=1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["books"][0]["title"], "Fantastic Mr. Fox");
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            "/api/books?sort=newest&limit=1&offset=1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["books"][0]["id"], second_id);
+
+        let (status, _, body) = request(app.clone(), "GET", "/api/books?sort=sideways", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_request");
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            "/api/books?q=dahl&location=Living%20Room",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let filtered = json_body(&body);
+        assert_eq!(filtered["books"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["books"][0]["id"], third_id);
+        assert_eq!(filtered["locations"].as_array().unwrap().len(), 2);
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            &format!("/api/books?location={UNASSIGNED_FILTER}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let unassigned = json_body(&body);
+        assert_eq!(unassigned["books"].as_array().unwrap().len(), 1);
+        assert_eq!(unassigned["books"][0]["id"], second_id);
+
+        // Inline location editing and metadata editing.
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/books/{first_id}"),
+            Some(json!({ "location": "Bedroom", "pages": 250 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["location"], "Bedroom");
+        assert_eq!(json_body(&body)["pages"], 250);
+
+        let (status, _, _) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/books/{first_id}"),
+            Some(json!({ "isbn13": "9780140328721" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = request(
+            app.clone(),
+            "PATCH",
+            "/api/books/999999",
+            Some(json!({ "location": "Kitchen" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/books/{first_id}"),
+            Some(json!({ "location": null })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, headers, body) = request(app.clone(), "GET", "/api/export.csv", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/csv")
+        );
+        assert!(
+            headers[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .contains("books.csv")
+        );
+        assert!(body.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let csv = String::from_utf8(body[3..].to_vec()).unwrap();
+        assert!(csv.starts_with("id,isbn13,source_id,title,"));
+        assert!(csv.contains("Tajný život kníh"));
+        assert!(csv.contains("Fantastic Mr. Fox"));
+        assert!(csv.contains("\"Popis \"\"knihy\"\"\""));
+
+        let (status, _, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/api/books/{third_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/api/books/{third_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, body) = request(app, "GET", "/api/books", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["books"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn locations_api_manages_list_and_rejects_unknown_or_duplicate_names() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+
+        let (status, _, body) = request(app.clone(), "GET", "/api/locations", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["locations"], json!([]));
+
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/locations",
+            Some(json!({ "name": "   " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_location");
+
+        let long_name = "x".repeat(81);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/locations",
+            Some(json!({ "name": long_name })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, headers, body) = request(
+            app.clone(),
+            "POST",
+            "/api/locations",
+            Some(json!({ "name": "  Living   Room  " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let living = json_body(&body);
+        assert_eq!(living["name"], "Living Room");
+        assert_eq!(living["bookCount"], 0);
+        let living_id = living["id"].as_i64().unwrap();
+        assert_eq!(
+            headers[header::LOCATION],
+            format!("/api/locations/{living_id}")
+        );
+
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/locations",
+            Some(json!({ "name": "living   room" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&body)["code"], "duplicate_location");
+        assert_eq!(json_body(&body)["location"]["id"], living_id);
+
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/locations",
+            Some(json!({ "name": "Kitchen" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let kitchen_id = json_body(&body)["id"].as_i64().unwrap();
+
+        // Unknown or misspelled locations are rejected instead of being stored as free text.
+        let no_location = "9788055189376";
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": no_location, "title": "Typo", "location": "Kitchn" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_location");
+        let (status, _, body) = request(app.clone(), "GET", "/api/books", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["books"], json!([]));
+
+        // Case-insensitive input stores the canonical managed spelling.
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": no_location, "title": "Book A", "location": "kitchen" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let book_a = json_body(&body);
+        assert_eq!(book_a["location"], "Kitchen");
+        let book_a_id = book_a["id"].as_i64().unwrap();
+
+        let (status, _, body) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(
+                json!({ "isbn13": "9780140328721", "title": "Book B", "location": "Living Room" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let book_b_id = json_body(&body)["id"].as_i64().unwrap();
+
+        let (status, _, body) = request(app.clone(), "GET", "/api/locations", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let locations = json_body(&body);
+        assert_eq!(locations["locations"][0]["name"], "Kitchen");
+        assert_eq!(locations["locations"][0]["bookCount"], 1);
+        assert_eq!(locations["locations"][1]["name"], "Living Room");
+        assert_eq!(locations["locations"][1]["bookCount"], 1);
+
+        // Rename moves every assigned copy to the new spelling.
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/locations/{living_id}"),
+            Some(json!({ "name": "Lounge" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["name"], "Lounge");
+        assert_eq!(json_body(&body)["bookCount"], 1);
+        let (status, _, body) = request(app.clone(), "GET", "/api/books", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let books = json_body(&body);
+        let renamed = books["books"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|book| book["id"] == book_b_id)
+            .unwrap();
+        assert_eq!(renamed["location"], "Lounge");
+        assert_eq!(books["locations"], json!(["Kitchen", "Lounge"]));
+
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/locations/{kitchen_id}"),
+            Some(json!({ "name": "LOUNGE" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&body)["code"], "duplicate_location");
+
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            "/api/locations/999999",
+            Some(json!({ "name": "Nowhere" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&body)["code"], "location_not_found");
+
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/books/{book_a_id}"),
+            Some(json!({ "location": "Cellar" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_location");
+
+        // Deleting a location unassigns its books rather than leaving dangling names.
+        let (status, _, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/api/locations/{living_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, _) = request(
+            app.clone(),
+            "DELETE",
+            &format!("/api/locations/{living_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            &format!("/api/books?location={UNASSIGNED_FILTER}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let unassigned = json_body(&body);
+        assert_eq!(unassigned["books"].as_array().unwrap().len(), 1);
+        assert_eq!(unassigned["books"][0]["id"], book_b_id);
+        assert_eq!(unassigned["locations"], json!(["Kitchen"]));
+
+        // Case-only rename keeps the same row and updates a filtered view cleanly.
+        let (status, _, body) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/locations/{kitchen_id}"),
+            Some(json!({ "name": "kitchen" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["name"], "kitchen");
+        assert_eq!(json_body(&body)["bookCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn create_and_patch_validation_errors_are_clean_bad_requests() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": "9788055189376" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": "9788055189377", "title": "Bad checksum" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": "9788055189376", "title": "x", "rating": 9 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/api/books",
+            Some(json!({ "isbn13": "9788055189376", "title": "x", "pages": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) =
+            request(app, "POST", "/api/books", Some(json!(["not an object"]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "invalid_request");
+    }
+
+    #[test]
+    fn patch_whitelist_rejects_unknown_and_non_editable_fields() {
+        let mut object = serde_json::Map::new();
+        object.insert("isbn13".into(), json!("9788055189376"));
+        assert!(parse_patch(&object).is_err());
+
+        let mut object = serde_json::Map::new();
+        object.insert("bogus".into(), json!("x"));
+        assert!(parse_patch(&object).is_err());
+
+        let mut object = serde_json::Map::new();
+        object.insert("location".into(), json!("  Shelf  "));
+        let updates = parse_patch(&object).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "location");
+        assert!(matches!(&updates[0].1, FieldValue::Text(value) if value == "Shelf"));
+
+        let mut object = serde_json::Map::new();
+        object.insert("pages".into(), json!(0));
+        assert!(parse_patch(&object).is_err());
+    }
+}

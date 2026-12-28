@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+        <meta name="theme-color" content="#1f3d2b" />
+        <meta name="description" content="Self-hosted physical book catalog with ISBN barcode scanning." />
+        <title>Home Library</title>
+        <link rel="stylesheet" href="/assets/styles.css" />
+        <script defer src="/assets/html5-qrcode.min.js"></script>
+        <script defer src="/assets/app.js"></script>
+    </head>
+    <body>
+        <header class="topbar">
+            <div class="topbar-inner">
+                <div>
+                    <p class="eyebrow">Home catalog</p>
+                    <h1>Home Library</h1>
+                    <button type="button" class="btn btn-small btn-secondary" id="addBookBtn" aria-label="Add book">
+                        +
+                    </button>
+                    <a class="btn btn-ghost" href="/api/export.csv" download="books.csv">Export CSV</a>
+                </div>
+            </div>
+        </header>
+
+        <main class="layout">
+            <!-- Sidebar facets (desktop visible; mobile hides via CSS) -->
+            <aside class="library-sidebar">
+                <div class="sidebar-search">
+                    <label class="sr-only" for="facetAuthor">Filter by author</label>
+                    <span class="search-icon" aria-hidden="true">⌕</span>
+                    <input id="facetAuthor" type="search" placeholder="Author…" autocomplete="off" />
+                </div>
+                <div class="sidebar-filters">
+                    <h4 class="sidebar-heading">Authors</h4>
+                    <div id="authorPills" class="pills"></div>
+
+                    <h4 class="sidebar-heading">Genres</h4>
+                    <div id="genrePills" class="pills"></div>
+
+                    <h4 class="sidebar-heading">Years</h4>
+                    <div id="yearPills" class="pills"></div>
+
+                    <div class="sidebar-year-range">
+                        <label class="sr-only" for="facetYearMin">Year from</label>
+                        <input
+                            id="facetYearMin"
+                            type="number"
+                            placeholder="From"
+                            autocomplete="off"
+                            min="1000"
+                            max="9999" />
+                        <label class="sr-only" for="facetYearMax">Year to</label>
+                        <input
+                            id="facetYearMax"
+                            type="number"
+                            placeholder="To"
+                            autocomplete="off"
+                            min="1000"
+                            max="9999" />
+                    </div>
+
+                    <button id="resetFacetsBtn" class="btn btn-small btn-secondary">Reset filters</button>
+                </div>
+            </aside>
+
+            <section class="library" aria-labelledby="library-heading">
+                <div class="library-header">
+                    <h2 id="library-heading">Library <span id="bookCount" class="count"></span></h2>
+                    <button type="button" class="btn btn-small btn-secondary" data-manage-locations>
+                        Manage locations
+                    </button>
+                </div>
+                <div class="library-controls">
+                    <div class="library-control-row">
+                        <label class="search-box">
+                            <span class="sr-only">Search library</span>
+                            <span class="search-icon" aria-hidden="true">⌕</span>
+                            <input
+                                id="searchInput"
+                                type="search"
+                                placeholder="Search title, author or ISBN"
+                                autocomplete="off" />
+                        </label>
+                        <label class="sort-box">
+                            <span class="sr-only">Sort library</span>
+                            <select id="sortSelect" autocomplete="off">
+                                <option value="newest">Newest first</option>
+                                <option value="title">Title A–Z</option>
+                                <option value="author">Author A–Z</option>
+                                <option value="year">Year (newest)</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div id="filterPills" class="pills filter-pills" role="group" aria-label="Filter by location"></div>
+                </div>
+                <div id="libraryStatus" class="status" role="status" aria-live="polite" hidden></div>
+                <div id="bookList" class="book-list"></div>
+                <nav id="pagination" class="pagination" aria-label="Library pages" hidden>
+                    <button id="prevPageBtn" class="btn btn-small btn-secondary" type="button">← Previous</button>
+                    <span id="pageInfo" class="page-info" aria-live="polite"></span>
+                    <button id="nextPageBtn" class="btn btn-small btn-secondary" type="button">Next →</button>
+                </nav>
+                <p id="emptyLibrary" class="empty-state" hidden>Your library is empty.</p>
+            </section>
+        </main>
+
+        <dialog id="addBookDialog" class="modal-dialog" aria-labelledby="addBookHeading">
+            <div class="modal-inner">
+                <div class="modal-header">
+                    <h2 id="addBookHeading">Add a book</h2>
+                    <button id="closeAddBookBtn" type="button" class="btn btn-small btn-secondary">Close</button>
+                </div>
+                <p class="hint">Scan the ISBN barcode on the back of the book, or type the ISBN-10 / ISBN-13 below.</p>
+
+                <div class="scan-controls">
+                    <button
+                        id="scanBtn"
+                        class="btn btn-primary btn-scan"
+                        type="button"
+                        aria-expanded="false"
+                        aria-controls="scannerPanel">
+                        <span class="btn-icon" aria-hidden="true">▣</span>
+                        <span id="scanBtnLabel">Scan barcode</span>
+                    </button>
+                    <label class="btn btn-secondary" for="barcodePhotoInput"> Take photo / upload </label>
+                    <input id="barcodePhotoInput" type="file" accept="image/*" capture="environment" hidden />
+
+                    <form id="isbnForm" class="isbn-form" autocomplete="off">
+                        <label class="sr-only" for="isbnInput">ISBN</label>
+                        <input
+                            id="isbnInput"
+                            name="isbn"
+                            type="text"
+                            autocomplete="off"
+                            autocapitalize="characters"
+                            spellcheck="false"
+                            placeholder="ISBN-10 or ISBN-13"
+                            enterkeyhint="search" />
+                        <button id="lookupBtn" class="btn btn-secondary" type="submit">Look up</button>
+                    </form>
+                </div>
+
+                <div id="scannerPanel" class="scanner-panel" hidden>
+                    <div id="scannerViewport" class="scanner-viewport">
+                        <video id="nativeVideo" class="scanner-video" playsinline muted hidden></video>
+                        <div id="html5Reader" class="scanner-reader" hidden></div>
+                    </div>
+                    <p id="scannerHint" class="hint">Hold the barcode inside the frame. It is read automatically.</p>
+                    <button id="stopScanBtn" class="btn btn-secondary" type="button">Stop camera</button>
+                </div>
+
+                <div id="statusBanner" class="status" role="status" aria-live="polite" hidden></div>
+
+                <div id="addCard" class="add-card-body" hidden>
+                    <div id="previewContent" class="preview" hidden>
+                        <div class="preview-cover-wrap">
+                            <img id="previewCover" class="preview-cover" alt="" hidden />
+                            <div id="previewCoverPlaceholder" class="cover-placeholder" aria-hidden="true">📖</div>
+                        </div>
+                        <div class="preview-info">
+                            <h3 id="previewTitle"></h3>
+                            <p id="previewSubtitle" class="subtitle" hidden></p>
+                            <p id="previewAuthors" class="authors"></p>
+                            <dl class="meta-grid">
+                                <div>
+                                    <dt>Publisher</dt>
+                                    <dd id="previewPublisher">—</dd>
+                                </div>
+                                <div>
+                                    <dt>Published</dt>
+                                    <dd id="previewYear">—</dd>
+                                </div>
+                                <div>
+                                    <dt>Rating</dt>
+                                    <dd id="previewRating">—</dd>
+                                </div>
+                                <div>
+                                    <dt>Pages</dt>
+                                    <dd id="previewPages">—</dd>
+                                </div>
+                                <div>
+                                    <dt>Language</dt>
+                                    <dd id="previewLanguage">—</dd>
+                                </div>
+                                <div>
+                                    <dt>ISBN</dt>
+                                    <dd id="previewIsbn"></dd>
+                                </div>
+                            </dl>
+                            <p id="previewOwned" class="badge-warn" hidden></p>
+                            <p id="previewDescription" class="description"></p>
+                            <p id="previewSource" class="source-line"></p>
+                        </div>
+                    </div>
+
+                    <form id="manualForm" class="manual-form" hidden>
+                        <div class="manual-heading">
+                            <h3>Not found in the metadata sources</h3>
+                            <p class="hint">
+                                Check the ISBN, or enter the book details manually. ISBN:
+                                <strong id="manualIsbn"></strong>
+                            </p>
+                        </div>
+                        <div class="form-grid">
+                            <label class="field field-wide"
+                                >Title *
+                                <input id="manualTitle" name="title" required maxlength="1000" />
+                            </label>
+                            <label class="field"
+                                >Author(s)
+                                <input id="manualAuthors" name="authors" placeholder="Comma separated" />
+                            </label>
+                            <label class="field"
+                                >Subtitle
+                                <input id="manualSubtitle" name="subtitle" placeholder="Subtitle" />
+                            </label>
+                            <label class="field"
+                                >Publisher
+                                <input id="manualPublisher" name="publisher" />
+                            </label>
+                            <label class="field"
+                                >Published year
+                                <input
+                                    id="manualYear"
+                                    name="publishedYear"
+                                    inputmode="numeric"
+                                    maxlength="10"
+                                    placeholder="2023" />
+                            </label>
+                            <label class="field"
+                                >Pages
+                                <input id="manualPages" name="pages" type="number" min="1" inputmode="numeric" />
+                            </label>
+                            <label class="field"
+                                >Language
+                                <input id="manualLanguage" name="language" maxlength="40" placeholder="sk, cs, en" />
+                            </label>
+                            <label class="field"
+                                >Rating (0–10)
+                                <input
+                                    id="manualRating"
+                                    name="rating"
+                                    type="number"
+                                    min="0"
+                                    max="10"
+                                    step="0.1"
+                                    inputmode="decimal" />
+                            </label>
+                            <label class="field field-wide"
+                                >Genres
+                                <input
+                                    id="manualGenres"
+                                    name="genres"
+                                    placeholder="Comma separated, e.g. fiction, mystery" />
+                            </label>
+                            <label class="field field-wide"
+                                >Description
+                                <textarea id="manualDescription" name="description" rows="3"></textarea>
+                            </label>
+                            <label class="field field-wide"
+                                >Cover image URL
+                                <input id="manualCoverUrl" name="coverUrl" placeholder="https://..." />
+                            </label>
+                        </div>
+                    </form>
+
+                    <div class="location-block">
+                        <div class="location-select-row">
+                            <label class="field" for="locationSelect"
+                                >Location <span class="optional">(optional)</span>
+                                <select id="locationSelect" autocomplete="off">
+                                    <option value="">Unassigned</option>
+                                </select>
+                            </label>
+                            <button type="button" class="btn btn-small btn-secondary" data-manage-locations>
+                                Manage
+                            </button>
+                        </div>
+                        <div id="quickLocationPills" class="pills" aria-label="Existing locations"></div>
+                    </div>
+
+                    <div class="card-actions">
+                        <button id="saveBtn" class="btn btn-primary" type="button">Save to library</button>
+                        <button id="cancelAddBtn" class="btn btn-secondary" type="button">Cancel</button>
+                    </div>
+                </div>
+            </div>
+        </dialog>
+
+        <dialog id="locationsDialog" class="modal-dialog" aria-labelledby="locationsHeading">
+            <div class="modal-inner">
+                <div class="modal-header">
+                    <h2 id="locationsHeading">Manage locations</h2>
+                    <button id="closeLocationsBtn" type="button" class="btn btn-small btn-secondary">Close</button>
+                </div>
+                <p class="hint">
+                    Choose from this list when adding or editing books. Renaming moves all books in that location;
+                    deleting unassigns them.
+                </p>
+                <form id="locationAddForm" class="location-add-form" autocomplete="off">
+                    <label class="sr-only" for="newLocationInput">New location name</label>
+                    <input
+                        id="newLocationInput"
+                        type="text"
+                        maxlength="80"
+                        placeholder="New location, e.g. Kitchen"
+                        autocomplete="off" />
+                    <button id="addLocationBtn" type="submit" class="btn btn-primary">Add location</button>
+                </form>
+                <div id="locationsStatus" class="status" role="status" aria-live="polite" hidden></div>
+                <div id="locationsManagerList" class="location-manage-list"></div>
+            </div>
+        </dialog>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </body>
+</html>

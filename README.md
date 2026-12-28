@@ -1,0 +1,265 @@
+# Home Library
+
+A small self-hosted **physical book catalog** written in Rust. It runs as a single static container
+on `linux/amd64` and `linux/arm64`, listens on plain HTTP at `0.0.0.0:8080`, and stores everything
+in one SQLite file (`/data/books.db` by default). The browser UI is embedded in the binary and
+works on phones and desktops — there is no separate mobile app and no CDN dependency.
+
+## Features
+
+- **Browser camera barcode scanner**
+  - Uses the native `BarcodeDetector` API (`ean_13`, `ean_8`, `upc_a`) when the browser supports it.
+  - Falls back to the bundled `html5-qrcode` library for browsers without native support (including
+    iOS Safari). The library is compiled into the binary and served locally at
+    `/assets/html5-qrcode.min.js`, so it works offline/on a LAN.
+  - Camera access requires a secure context (`https://` or `http://localhost`). Put the container
+    behind an HTTPS reverse proxy for phone use.
+- **Manual ISBN entry** beside the scan button. USB/Bluetooth barcode scanners that type digits and
+  send `Enter` work directly in the ISBN box.
+- **Metadata lookup** from [databazeknih.cz](https://www.databazeknih.cz) with the existing scraper:
+  clean browser headers (only the single `state=Czech%20Republic` cookie), `maxConcurrency: 1`,
+  `>= 1500 ms` spacing between outbound requests, HTTP and `<meta http-equiv="refresh">` redirect
+  handling, and strict ISBN matching (the site sometimes redirects an unknown ISBN to an unrelated
+  book).
+- **Open Library fallback** only when databazeknih.cz has a real no-match for a non-Czech/Slovak
+  ISBN (not in the `978-80` group). Network failures, timeouts, throttling and blocked HTML are
+  never treated as "not found" — they answer `502`/`429` with a clear error message in the UI.
+- **Preview, duplicate check and one-tap save.** The preview shows cover, title, subtitle, authors,
+  publisher, year, rating, pages, language, description and ISBN, and reports how many copies of
+  that ISBN are already owned.
+- **Managed locations** so shelves/rooms are chosen from a list instead of typed freely. Add,
+  rename, and delete locations in **Manage locations**; book forms and inline editors use a
+  dropdown of existing locations. Renaming updates every assigned book, deleting unassigns them.
+  Existing free-text book locations are imported automatically on startup, merging case and
+  whitespace variants.
+- **Library view** as a cover-forward responsive card grid with pagination (24 books per page),
+  text search over title/authors/ISBN, sorting (newest, title, author, year), location filter pills
+  (`All`, `Unassigned`, and each managed location), inline location editing, delete, and UTF-8 CSV
+  export with BOM for Excel.
+- **SQLite** via `rusqlite` with the `bundled` feature; schema migrations run automatically on
+  startup. No external C libraries are needed for cross-compilation.
+
+## Running
+
+### Docker (recommended)
+
+The Dockerfile builds on the host architecture and cross-compiles a static musl binary for the
+requested target with `cargo-zigbuild` + Zig.
+
+```bash
+# Single architecture
+docker buildx build --platform linux/arm64 -t home-library:latest --load .
+
+# Multi-architecture image
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t home-library:latest --push .
+```
+
+Run with a persistent `/data` volume:
+
+```bash
+docker run -d --name home-library \
+  -p 8080:8080 \
+  -v home-library-data:/data \
+  home-library:latest
+```
+
+TLS is intentionally terminated by a reverse proxy in front of the container. Serve it over HTTPS
+(e.g. Caddy/Traefik/nginx) so the phone browser grants camera access.
+
+### Local development
+
+```bash
+cargo test
+DATABASE_PATH=./books.db cargo run --release
+# open http://localhost:8080
+```
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8080` | HTTP port; binds `0.0.0.0` |
+| `DATABASE_PATH` | `/data/books.db` | SQLite database file; parent directories are created |
+| `DATABAZEKNIH_SITE` | `https://www.databazeknih.cz` | Override for tests/local fixtures |
+| `OPENLIBRARY_SITE` | `https://openlibrary.org` | Override for tests/local fixtures |
+
+## JSON API
+
+All request/response JSON fields use `camelCase`.
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13, fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
+| `GET /api/books?q=<text>&location=<location>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips. |
+| `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. |
+| `PATCH /api/books/{id}` | Updates `location` (existing managed location name or `null` to clear) and/or editable metadata: `title`, `subtitle`, `authors`, `publisher`, `publishedYear`, `language`, `pages`, `rating`, `genres`, `description`, `coverUrl`, `sourceId`, `sourceUrl`. Returns the updated book. |
+| `DELETE /api/books/{id}` | Deletes a copy (`204`); unknown ids return `404`. |
+| `GET /api/locations` | Lists managed locations with `id`, `name`, and `bookCount`, sorted case-insensitively. |
+| `POST /api/locations` | Creates a location from `{"name":"Kitchen"}` (`201`). Names are trimmed and whitespace-collapsed; duplicates differing only by case return `409` with `code: "duplicate_location"`. |
+| `PATCH /api/locations/{id}` | Renames a location (`{"name":"New name"}`) and updates all books assigned to it. Duplicate names return `409 duplicate_location`; unknown ids return `404 location_not_found`. |
+| `DELETE /api/locations/{id}` | Deletes a location (`204`) and sets its books to unassigned; unknown ids return `404 location_not_found`. |
+| `GET /api/export.csv` | Full catalog as UTF-8 CSV with BOM, quoted fields, CRLF line endings and `Content-Disposition: attachment`. |
+| `GET /healthz` | `200` with body `ok`. |
+| `GET /` | Embedded browser UI. Static assets live under `/assets/`. |
+
+### Lookup response
+
+```json
+{
+  "isbn13": "9788055189376",
+  "title": "Tajný život kníh",
+  "subtitle": "Prečo knihy znamenajú viac než slová",
+  "authors": ["Tom Mole"],
+  "publisher": "Ikar (SK)",
+  "publishedYear": "2023",
+  "language": "sk",
+  "pages": 240,
+  "rating": 4.15,
+  "genres": ["Literatúra"],
+  "description": "…",
+  "coverUrl": "https://www.databazeknih.cz/…",
+  "sourceId": "528635",
+  "sourceUrl": "https://www.databazeknih.cz/prehled-knihy/…-528635",
+  "source": "databazeknih",
+  "alreadyOwnedCount": 0
+}
+```
+
+Error semantics:
+
+- `400` — invalid ISBN or request body, invalid pagination limit or sort value, invalid location
+  name, or assignment to a location that has not been created (`code: "invalid_location"`).
+- `404` — both metadata paths returned a real no-match (`code: "isbn_not_found"`). Only this case
+  enables the UI's manual-save fallback.
+- `409` — duplicate ISBN needs confirmation (`duplicate_isbn`) or a location name already exists
+  (`duplicate_location`).
+- `429` with `Retry-After` — upstream metadata site is throttling.
+- `502` — network failure, timeout, unexpected/blocked HTML, or invalid JSON from a metadata source.
+  The UI shows the error and does **not** offer manual save as if the book did not exist.
+
+### POST /api/books example
+
+Create the location first (or use the UI's **Manage locations** dialog):
+
+```bash
+curl -X POST http://localhost:8080/api/locations \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Kitchen"}'
+```
+
+Then save the book:
+
+```bash
+curl -X POST http://localhost:8080/api/books \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "isbn13": "9788055189376",
+    "title": "Tajný život kníh",
+    "subtitle": "Prečo knihy znamenajú viac než slová",
+    "authors": ["Tom Mole"],
+    "publisher": "Ikar (SK)",
+    "publishedYear": "2023",
+    "language": "sk",
+    "pages": 240,
+    "rating": 4.15,
+    "genres": ["Literatúra"],
+    "description": "Popis",
+    "coverUrl": "https://example.test/cover.jpg",
+    "sourceId": "528635",
+    "sourceUrl": "https://www.databazeknih.cz/prehled-knihy/kniha-528635",
+    "location": "Kitchen"
+  }'
+```
+
+To add a second physical copy, repeat with `"confirmDuplicate": true`.
+
+`authors` and `genres` on input may be JSON arrays or comma/semicolon-separated strings; they are
+stored as JSON text in SQLite and returned as arrays.
+
+## SQLite schema
+
+The `books` table stores one row per physical copy:
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | |
+| `isbn13` | `TEXT NOT NULL` | Digits only, indexed but not unique (copies allowed after confirmation) |
+| `source_id` | `TEXT` | e.g. `528635` from Databáze knih |
+| `title` | `TEXT NOT NULL` | |
+| `subtitle` | `TEXT` | |
+| `authors` | `TEXT NOT NULL` | JSON array |
+| `publisher` | `TEXT` | |
+| `published_year` | `TEXT` | |
+| `language` | `TEXT` | |
+| `pages` | `INTEGER` | |
+| `rating` | `REAL` | `0–5` scale |
+| `genres` | `TEXT` | JSON array or `NULL` |
+| `description` | `TEXT` | Plain text |
+| `cover_url` | `TEXT` | |
+| `source_url` | `TEXT` | |
+| `location` | `TEXT` | Optional managed location name, e.g. `Kitchen` or `Living Room`; `NULL` means unassigned |
+| `created_at` | `TEXT NOT NULL` | ISO-8601 UTC, e.g. `2026-12-28T13:00:00Z` |
+
+The `locations` table stores the managed list:
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | |
+| `name` | `TEXT NOT NULL` | Display spelling, e.g. `Kitchen` |
+| `normalized_name` | `TEXT NOT NULL UNIQUE` | Lowercased name used to prevent case-insensitive duplicates |
+
+## Development and tests
+
+```bash
+cargo fmt --check
+cargo test --locked
+cargo +1.90.0 check --locked --all-targets
+```
+
+The test suite covers:
+
+- HTML parsing with saved real fixtures (`testdata/meta_refresh.html`,
+  `testdata/book-528635.html`): meta-refresh target for `9788055189376`, the canonical
+  `/prehled-knihy/tajny-zivot-knih-preco-knihy-znamenaju-viac-nez-slova-528635` page, metadata
+  extraction and false-positive rejection.
+- HTTP/meta-refresh redirects, request pacing, upstream `429`/`403` handling, exact-ISBN matching
+  and Open Library fallback gating.
+- SQLite CRUD, duplicate ISBN copies, text/location/unassigned filtering, sorting, pagination
+  totals and slices, CSV export with BOM and escaping, ISBN validation/conversion, and all JSON
+  API error/status mappings.
+- Managed location CRUD, case-insensitive duplicate rejection, unknown-location rejection,
+  rename propagation, delete-unassign behavior, and migration/merging of existing free-text
+  locations.
+- Embedded UI assets and bundled scanner fallback presence.
+
+### Manual verification
+
+```bash
+# health and UI
+curl -i http://localhost:8080/healthz
+curl -i http://localhost:8080/ | head
+
+# lookup (no save), locations, save, duplicate confirmation, edit, export
+curl -s 'http://localhost:8080/api/lookup?isbn=978-80-551-8937-6' | jq
+curl -s -X POST http://localhost:8080/api/locations \
+  -H 'Content-Type: application/json' -d '{"name":"Kitchen"}' | jq
+curl -s -X POST http://localhost:8080/api/locations \
+  -H 'Content-Type: application/json' -d '{"name":"Living Room"}' | jq
+curl -s -X POST http://localhost:8080/api/books \
+  -H 'Content-Type: application/json' \
+  -d '{"isbn13":"9788055189376","title":"Tajný život kníh","authors":["Tom Mole"],"location":"Kitchen"}' | jq
+curl -s -X POST http://localhost:8080/api/books \
+  -H 'Content-Type: application/json' \
+  -d '{"isbn13":"9788055189376","title":"Tajný život kníh","authors":["Tom Mole"],"confirmDuplicate":true}' | jq
+curl -s 'http://localhost:8080/api/books?location=Kitchen' | jq
+curl -s -X PATCH http://localhost:8080/api/books/1 \
+  -H 'Content-Type: application/json' -d '{"location":"Living Room"}' | jq
+curl -s -D - 'http://localhost:8080/api/export.csv' | head
+```
+
+## Third-party browser asset
+
+`web/html5-qrcode.min.js` is [html5-qrcode](https://github.com/mebjas/html5-qrcode) 2.3.8,
+licensed under Apache-2.0 (see `web/HTML5-QRCODE-LICENSE.txt`). It is embedded in the binary via
+`include_str!` and served locally; no external CDN is used.
