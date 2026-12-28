@@ -24,7 +24,6 @@ const state = {
     scan: null,
     scanToken: 0,
     scanStarting: false,
-    scanCleanup: Promise.resolve(),
 };
 
 function $(id) {
@@ -965,68 +964,24 @@ async function stopScanner() {
     }
 }
 
-async function decodeImageFile(file) {
-    // 1. Try native BarcodeDetector on an ImageBitmap if supported
-    if ("BarcodeDetector" in window && typeof createImageBitmap === "function") {
-        try {
-            const bitmap = await createImageBitmap(file);
-            let detector;
-            try {
-                detector = new BarcodeDetector({
-                    formats: ["ean_13", "ean_8", "upc_a", "upc_e", "code_128"],
-                });
-            } catch (_) {
-                detector = new BarcodeDetector();
-            }
-            const codes = await detector.detect(bitmap);
-            if (typeof bitmap.close === "function") bitmap.close();
-            if (codes && codes.length && codes[0].rawValue) {
-                return String(codes[0].rawValue).trim();
-            }
-        } catch (_) {}
-    }
-
-    // 2. Fallback to html5-qrcode file scanner if loaded
-    if (typeof Html5Qrcode !== "undefined") {
-        const tempId = "html5FileReader";
-        let host = document.getElementById(tempId);
-        if (!host) {
-            host = document.createElement("div");
-            host.id = tempId;
-            host.hidden = true;
-            document.body.appendChild(host);
-        }
-        // eslint-disable-next-line no-undef
-        const fileScanner = new Html5Qrcode(tempId, /* verbose= */ false);
-        try {
-            const decoded = await fileScanner.scanFile(file, /* showImage= */ false);
-            return String(decoded || "").trim();
-        } finally {
-            try {
-                await fileScanner.clear();
-            } catch (_) {}
-        }
-    }
-
-    return "";
-}
-
 async function handleBarcodeFile(file) {
     if (!file) return;
     await stopScanner();
-    showStatus("Reading barcode from image…", "info");
+    showLibraryStatus("Decoding barcode on server…", "info");
+    const formData = new FormData();
+    formData.append("file", file);
     try {
-        const code = await decodeImageFile(file);
-        if (!code) {
-            showStatus(
-                "Could not read a barcode from that photo. Try closer/flatter lighting or enter the ISBN manually.",
-                "error",
-            );
-            return;
-        }
-        await handleScannedIsbn(code);
-    } catch (_) {
-        showStatus("Barcode decoding failed for this image. Enter the ISBN manually to continue.", "error");
+        const response = await fetch("/api/barcode/decode", {
+            method: "POST",
+            body: formData,
+        });
+        const data = await readJson(response);
+        if (!response.ok) throw new Error(data.error || "Decoding failed");
+        showLibraryStatus("");
+        await handleScannedIsbn(data.isbn);
+    } catch (err) {
+        showLibraryStatus(err.message, "error");
+        $("isbnInput").focus();
     }
 }
 

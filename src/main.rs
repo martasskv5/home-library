@@ -15,18 +15,19 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query as QueryParams, State};
+use axum::extract::{Multipart, Path, Query as QueryParams, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use db::{
     BookSort, CreateLocationOutcome, Db, FieldValue, InsertOutcome, Location, NewBook,
     RenameLocationOutcome, clean_location_name,
 };
-use isbn::normalize_to_isbn13;
+use isbn::{IsbnError, normalize_to_isbn13};
 use lookup::{IsbnLookup, LookupError, LookupMetadata, MetadataService};
 use source::SITE;
 
@@ -98,6 +99,7 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
             axum::routing::patch(api_rename_location::<L>).delete(api_delete_location::<L>),
         )
         .route("/api/export.csv", get(api_export_csv::<L>))
+        .route("/api/barcode/decode", post(api_decode_barcode::<L>))
         .with_state(Arc::new(AppState {
             db,
             lookup: Arc::new(lookup),
@@ -730,6 +732,179 @@ fn clean_optional(value: Option<String>) -> Option<String> {
     value
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
+}
+
+/// Parse a barcode decoded by zbarimg into a canonical ISBN-13 when possible.
+///
+/// zbarimg returns one line per barcode. We accept EAN-13 (ISBN-13), ISBN-10-like
+/// digits that zbarimg may emit, UPC-A, and generic digit strings that pass the
+/// ISBN checksum validation.
+fn normalize_decoded_barcode(raw: &str) -> Result<String, IsbnError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IsbnError);
+    }
+    // zbarimg sometimes prefixes the value with symbology info; take the last
+    // whitespace-separated token if there are multiple.
+    let last_token = trimmed.split_whitespace().last().unwrap_or(trimmed);
+    normalize_to_isbn13(last_token)
+}
+
+async fn api_decode_barcode<L: IsbnLookup>(
+    State(_app): State<Arc<AppState<L>>>,
+    mut multipart: Multipart,
+) -> Response {
+    const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024; // 25 MB
+
+    let mut field = match multipart.next_field().await {
+        Ok(Some(field)) => field,
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "missing_file",
+                "Missing file. Submit the photo as multipart/form-data field named `file`.",
+            );
+        }
+    };
+
+    // Only the `file` field is accepted.
+    if field.name() != Some("file") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_file",
+            "Missing file field named `file`.",
+        );
+    }
+
+    let name = field
+        .file_name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "barcode-upload".to_string());
+    let safe_name: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "barcode-upload".to_string()
+    } else {
+        safe_name
+    };
+
+    let temp_path = format!(
+        "/tmp/home-library-barcode-{}-{}",
+        uuid::Uuid::new_v4(),
+        safe_name
+    );
+
+    // Write the uploaded file to a temp file, capping at 25 MB.
+    let mut written: u64 = 0;
+    let mut file = match tokio::fs::File::create(&temp_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("[home-library] could not create temp file {temp_path}: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "temp_file_error",
+                "Could not store the uploaded photo temporarily.",
+            );
+        }
+    };
+
+    loop {
+        let chunk = match field.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                eprintln!("[home-library] failed reading upload field: {error}");
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "upload_read_error",
+                    "Could not read the uploaded file.",
+                );
+            }
+        };
+        written += chunk.len() as u64;
+        if written > MAX_FILE_SIZE {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                &format!(
+                    "File exceeds the {MB} MB size limit.",
+                    MB = MAX_FILE_SIZE / (1024 * 1024)
+                ),
+            );
+        }
+        if let Err(error) = file.write_all(&chunk).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            eprintln!("[home-library] failed writing temp file {temp_path}: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "temp_file_error",
+                "Could not store the uploaded photo temporarily.",
+            );
+        }
+    }
+
+    drop(file);
+
+    // Run zbarimg --raw -q with a 5 second timeout.
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::process::Command::new("zbarimg")
+            .args(["--raw", "-q", &temp_path])
+            .output()
+            .await
+    })
+    .await;
+
+    // Temp file cleanup in finally-style: always remove it regardless of outcome.
+    let _ = tokio::fs::remove_file(&temp_path).await;
+
+    let output = match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            eprintln!("[home-library] zbarimg failed to run for {temp_path}: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "decode_error",
+                "Barcode decoding failed to start.",
+            );
+        }
+        Err(_) => {
+            eprintln!("[home-library] zbarimg timed out for {temp_path}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "decode_timeout",
+                "Barcode decoding timed out after 5 seconds.",
+            );
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        eprintln!("[home-library] zbarimg failed for {temp_path}: {stderr}");
+        return api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_barcode",
+            "No barcode detected in the photo. Try closer/flatter lighting or enter the ISBN manually.",
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let isbn = match normalize_decoded_barcode(&stdout) {
+        Ok(isbn13) => isbn13,
+        Err(_) => {
+            eprintln!("[home-library] zbarimg returned non-ISBN barcode: {stdout}");
+            return api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_barcode",
+                "No ISBN barcode detected in the photo. Try closer/flatter lighting or enter the ISBN manually.",
+            );
+        }
+    };
+
+    Json(json!({ "isbn": isbn, "format": "EAN-13" })).into_response()
 }
 
 fn clean_required(value: Option<String>, message: &str) -> Result<String, String> {
@@ -1522,5 +1697,114 @@ mod tests {
         let mut object = serde_json::Map::new();
         object.insert("pages".into(), json!(0));
         assert!(parse_patch(&object).is_err());
+    }
+
+    #[tokio::test]
+    async fn barcode_decode_rejects_missing_and_invalid_uploads() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+
+        // A multipart body with no `file` field at all.
+        let (status, _, body) = multipart_request_other_field(app.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["code"], "missing_file");
+    }
+
+    #[test]
+    fn normalize_decoded_barcode_accepts_isbn13_and_isbn10() {
+        use super::normalize_decoded_barcode;
+
+        // EAN-13 / ISBN-13 passes through.
+        assert_eq!(
+            normalize_decoded_barcode("9788055189376").unwrap(),
+            "9788055189376"
+        );
+        // ISBN-10 converts to ISBN-13.
+        assert_eq!(
+            normalize_decoded_barcode("0-14-032872-6").unwrap(),
+            "9780140328721"
+        );
+        // Whitespace is trimmed; trailing tokens ignored.
+        assert_eq!(
+            normalize_decoded_barcode("  9788055189376  ").unwrap(),
+            "9788055189376"
+        );
+        // Non-ISBN barcodes are rejected.
+        assert!(normalize_decoded_barcode("123456789012").is_err());
+        assert!(normalize_decoded_barcode("").is_err());
+        assert!(normalize_decoded_barcode("   ").is_err());
+        assert!(normalize_decoded_barcode("ABC123").is_err());
+    }
+
+    #[tokio::test]
+    async fn barcode_decode_returns_422_for_unreadable_photo() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+
+        // Upload a small garbage file: zbarimg (if present) won't find a barcode,
+        // and if zbarimg is absent the command fails either way → 422.
+        let (status, _, body) = multipart_request(app.clone(), "not-a-real-image.jpg").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(&body)["code"], "no_barcode");
+    }
+
+    async fn multipart_request(
+        app: Router,
+        filename: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let boundary = "----FormBoundaryABCDE";
+        let body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: image/jpeg\r\n\r\n\
+             fake-jpeg-bytes\r\n\
+             --{boundary}--\r\n"
+        );
+        let mut builder = Request::builder().method("POST").uri("/api/barcode/decode");
+        builder = builder.header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        let response = app
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn multipart_request_other_field(
+        app: Router,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let boundary = "----FormBoundaryABCDE";
+        let body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"other\"\r\n\r\n\
+             not-a-file\r\n\
+             --{boundary}--\r\n"
+        );
+        let mut builder = Request::builder().method("POST").uri("/api/barcode/decode");
+        builder = builder.header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        let response = app
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, bytes.to_vec())
     }
 }

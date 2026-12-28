@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build on the host architecture and cross-compile to a static musl binary for the target
-# architecture (amd64 or arm64) with cargo-zigbuild + Zig. The runtime image is scratch.
+# architecture (amd64 or arm64) with cargo-zigbuild + Zig. The runtime image is debian:bookworm-slim
+# to include zbar-tools for barcode decoding.
 ARG RUST_VERSION=1.90
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS build
 
@@ -47,9 +48,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir -p /data \
     && chown 65534:65534 /data
 
-# Static musl binary with bundled SQLite and rustls root certificates: no libc, OpenSSL or CA
-# bundle is needed in the runtime image.
-FROM scratch
+# Runtime image with zbar-tools for barcode decoding
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends zbar-tools ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /home-library /home-library
 COPY --from=build --chown=65534:65534 /data /data
 ENV DATABASE_PATH=/data/books.db \

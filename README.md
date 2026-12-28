@@ -177,6 +177,25 @@ To add a second physical copy, repeat with `"confirmDuplicate": true`.
 `authors` and `genres` on input may be JSON arrays or comma/semicolon-separated strings; they are
 stored as JSON text in SQLite and returned as arrays.
 
+### POST /api/barcode/decode
+
+Decode an ISBN barcode from an uploaded photo server-side using `zbarimg`.
+
+```bash
+curl -X POST http://localhost:8080/api/barcode/decode \
+  -F "file=@barcode-photo.jpg"
+```
+
+Request body: `multipart/form-data` field named `file`, image max 25 MB.
+
+Responses:
+
+- `200 { "isbn": "9788055189376", "format": "EAN-13" }` — barcode decoded and normalized to ISBN-13.
+- `400 missing_file` — no `file` field in the multipart upload.
+- `413 file_too_large` — file exceeds 25 MB.
+- `422 no_barcode` — no barcode detected, or the barcode is not an ISBN/EAN-13/UPC that normalizes to ISBN-13.
+- `500` — temp file, timeout, or decode-startup failure.
+
 ## SQLite schema
 
 The `books` table stores one row per physical copy:
