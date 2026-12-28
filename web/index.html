@@ -115,17 +115,16 @@
                 <p class="hint">Scan the ISBN barcode on the back of the book, or type the ISBN-10 / ISBN-13 below.</p>
 
                 <div class="scan-controls">
-                    <button
+                    <label
                         id="scanBtn"
-                        class="btn btn-primary btn-scan"
-                        type="button"
-                        aria-expanded="false"
-                        aria-controls="scannerPanel">
+                        class="btn btn-primary btn-scan btn-upload"
+                        for="barcodePhotoInput"
+                        title="Scan barcode by camera or upload a barcode image">
                         <span class="btn-icon" aria-hidden="true">▣</span>
-                        <span id="scanBtnLabel">Scan barcode</span>
-                    </button>
-                    <label class="btn btn-secondary" for="barcodePhotoInput"> Take photo / upload </label>
+                        <span>Scan barcode</span>
+                    </label>
                     <input id="barcodePhotoInput" type="file" accept="image/*" capture="environment" hidden />
+                    <!-- </div> -->
 
                     <form id="isbnForm" class="isbn-form" autocomplete="off">
                         <label class="sr-only" for="isbnInput">ISBN</label>

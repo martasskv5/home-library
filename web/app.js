@@ -107,10 +107,10 @@ function resetAddCardState() {
     $("previewContent").hidden = true;
     $("manualForm").hidden = true;
     $("manualForm").reset();
-    $("scanBtnLabel").textContent = "Scan barcode";
-    $("scanBtn").setAttribute("aria-expanded", "false");
-    $("scanBtn").classList.remove("btn-secondary");
-    $("scanBtn").classList.add("btn-primary");
+    const scanBtn = $("scanBtn");
+    if (scanBtn) {
+        scanBtn.setAttribute("aria-expanded", "false");
+    }
     showStatus("");
     showLibraryStatus("");
 }
@@ -908,10 +908,6 @@ async function startScanner() {
     readerDiv.hidden = true;
     readerDiv.innerHTML = "";
     video.hidden = true;
-    $("scanBtnLabel").textContent = "Stop camera";
-    $("scanBtn").setAttribute("aria-expanded", "true");
-    $("scanBtn").classList.remove("btn-primary");
-    $("scanBtn").classList.add("btn-secondary");
 
     try {
         const nativeResult = await startNativeScannerIfAvailable(token);
@@ -956,18 +952,16 @@ async function stopScanner() {
     }
     const panel = $("scannerPanel");
     if (panel) panel.hidden = true;
-    if ($("scanBtnLabel")) $("scanBtnLabel").textContent = "Scan barcode";
-    if ($("scanBtn")) {
-        $("scanBtn").setAttribute("aria-expanded", "false");
-        $("scanBtn").classList.remove("btn-secondary");
-        $("scanBtn").classList.add("btn-primary");
+    const scanBtn = $("scanBtn");
+    if (scanBtn) {
+        scanBtn.setAttribute("aria-expanded", "false");
     }
 }
 
 async function handleBarcodeFile(file) {
     if (!file) return;
     await stopScanner();
-    showLibraryStatus("Decoding barcode on server…", "info");
+    showLibraryStatus("Processing barcode…", "info");
     const formData = new FormData();
     formData.append("file", file);
     try {
@@ -1223,10 +1217,9 @@ function init() {
     }
 
     const scanBtn = $("scanBtn");
-    if (scanBtn) {
+    if (scanBtn && barcodePhotoInput) {
         scanBtn.addEventListener("click", () => {
-            if (state.scan || state.scanStarting) stopScanner();
-            else startScanner();
+            barcodePhotoInput.click();
         });
     }
     const stopScanBtn = $("stopScanBtn");
