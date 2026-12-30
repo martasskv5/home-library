@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Installs or updates Home Library inside a Debian or Alpine container, without Docker.
 #
-# Runs from a checkout of the repository and builds the version it was checked out with. Normally
-# started by proxmox/home-library.sh (install) or by the `update` command it creates (update).
+# Installs the binary from the newest GitHub release. If there is no release yet, or with BUILD=yes,
+# it builds the newest commit of BRANCH from source instead. Normally started by
+# proxmox/home-library.sh (install) or by the `update` command it creates (update).
 #
+#   BUILD=yes   build from source instead of using a release (default: no)
 #   HTTPS=yes   listen on HTTPS with a self-signed certificate (default: no)
 #   PORT=8443   listen port, 1024-65535 (default: 8443 with HTTPS, otherwise 8080)
 #
@@ -12,7 +14,10 @@ set -Eeuo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+GITHUB=${GITHUB:-https://github.com}
+REPO=${REPO:-martasskv5/home-library}
+BRANCH=${BRANCH:-main}
+BUILD=${BUILD:-no}
 RUST_VERSION=1.90.0
 APP_USER=homelibrary # also the PostgreSQL role and database, so peer authentication just works
 BIN=/usr/local/bin/home-library
@@ -67,14 +72,18 @@ install_packages_debian() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl git iproute2 openssl postgresql zbar-tools
+    ca-certificates curl iproute2 openssl postgresql zbar-tools
+  if [[ $VERSION != v* ]]; then
+    apt-get install -y --no-install-recommends build-essential git
+  fi
   apt-get clean
 }
 
 install_packages_alpine() {
   # postgresql17 is pinned so that `apk upgrade` never crosses a major version, which would need a
   # manual pg_upgrade.
-  apk add --no-cache bash build-base ca-certificates curl git openssl postgresql17 zbar
+  apk add --no-cache bash ca-certificates curl openssl postgresql17 zbar
+  if [[ $VERSION != v* ]]; then apk add --no-cache build-base git; fi
 }
 
 # The toolchain lives in the work directory and is removed again afterwards.
@@ -84,8 +93,34 @@ install_rust() {
 }
 
 build() {
-  cd "$SRC"
+  git clone --quiet --depth 1 --branch "$BRANCH" "$GITHUB/$REPO.git" "$WORK/src"
+  cd "$WORK/src"
   "$CARGO_HOME/bin/cargo" build --release --locked
+  mv target/release/home-library "$WORK/home-library"
+}
+
+download() {
+  local asset
+  asset=home-library-$(uname -m)-linux
+  cd "$WORK"
+  curl -fsSL --retry 3 --remote-name-all \
+    "$GITHUB/$REPO/releases/download/$VERSION/$asset" \
+    "$GITHUB/$REPO/releases/download/$VERSION/$asset.sha256"
+  sha256sum -c "$asset.sha256"
+  mv "$asset" home-library
+}
+
+# Tag of the newest release; empty if there is none. /releases/latest redirects to its page.
+latest_release() {
+  local url
+  url=$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$GITHUB/$REPO/releases/latest") || return 1
+  if [[ $url == */releases/tag/v* ]]; then echo "${url##*/}"; fi
+}
+
+latest_commit() {
+  # The git protocol's ref listing, so that git is not needed just to check for updates.
+  curl -fsS --retry 3 "$GITHUB/$REPO.git/info/refs?service=git-upload-pack" |
+    tr -d '\0' | sed -n "s|^....\([0-9a-f]\{40\}\) refs/heads/$BRANCH\$|\1|p"
 }
 
 service_ctl() { # start|stop|restart service
@@ -239,17 +274,13 @@ UNIT
 }
 
 write_update_command() {
-  local origin branch
-  origin=$(git -C "$SRC" remote get-url origin)
-  branch=$(git -C "$SRC" rev-parse --abbrev-ref HEAD)
   cat >/usr/bin/update <<UPDATE
 #!/usr/bin/env bash
-# Update Home Library to the newest commit of its branch.
+# Update Home Library to the newest release. BUILD=yes update builds the newest commit instead.
 set -euo pipefail
-src=\$(mktemp -d /var/tmp/home-library-src.XXXXXX)
-trap 'rm -rf -- "\$src"' EXIT
-git clone --quiet --depth 1 --branch $(printf %q "$branch") $(printf %q "$origin") "\$src"
-bash "\$src/proxmox/install.sh"
+export GITHUB=$(printf %q "$GITHUB") REPO=$(printf %q "$REPO") BRANCH=$(printf %q "$BRANCH")
+script=\$(curl -fsSL --retry 3 "\$GITHUB/\$REPO/raw/\$BRANCH/proxmox/install.sh")
+bash -c "\$script"
 UPDATE
   chmod 755 /usr/bin/update
 }
@@ -268,7 +299,7 @@ healthy() {
 # Swap the binary, and go back to the previous one if the new version does not come up.
 deploy() {
   if [[ -f $BIN ]]; then cp -p "$BIN" "$BIN.old"; fi
-  install -m 755 "$SRC/target/release/home-library" "$BIN.new"
+  install -m 755 "$WORK/home-library" "$BIN.new"
   mv "$BIN.new" "$BIN"
   service_ctl restart home-library
   if healthy; then
@@ -308,7 +339,7 @@ if [[ ! -f $CONF/env ]]; then
 fi
 
 : >"$LOG"
-# Not /tmp: it is a RAM-backed tmpfs on Debian 13 and the build needs over a gigabyte.
+# Not /tmp: it is a RAM-backed tmpfs on Debian 13 and a source build needs over a gigabyte.
 WORK=$(mktemp -d /var/tmp/home-library-build.XXXXXX)
 export CARGO_HOME=$WORK/cargo RUSTUP_HOME=$WORK/rustup
 
@@ -317,15 +348,27 @@ if [[ $FIRST_INSTALL == no ]] && certificate_needs_renewal; then
   run "Restarting Home Library" service_ctl restart home-library
 fi
 
-COMMIT=$(git -C "$SRC" rev-parse HEAD)
-if [[ -x $BIN && -f $VERSION_FILE && $(<"$VERSION_FILE") == "$COMMIT" ]]; then
-  msg_ok "Home Library is already up to date (${COMMIT:0:7})"
+VERSION=""
+if [[ $BUILD != yes ]]; then
+  VERSION=$(latest_release) || fail "Could not check $GITHUB/$REPO for releases."
+fi
+if [[ -z $VERSION ]]; then
+  VERSION=$(latest_commit) || fail "Could not reach $GITHUB/$REPO."
+  [[ -n $VERSION ]] || fail "Branch $BRANCH was not found in $GITHUB/$REPO."
+fi
+if [[ $VERSION == v* ]]; then LABEL=$VERSION; else LABEL=${VERSION:0:7}; fi
+if [[ -x $BIN && -f $VERSION_FILE && $(<"$VERSION_FILE") == "$VERSION" ]]; then
+  msg_ok "Home Library is already up to date ($LABEL)"
   exit 0
 fi
 
 run "Installing packages" "install_packages_$OS"
-run "Installing the Rust $RUST_VERSION toolchain (temporary)" install_rust
-run "Building Home Library (this takes several minutes)" build
+if [[ $VERSION == v* ]]; then
+  run "Downloading Home Library $LABEL" download
+else
+  run "Installing the Rust $RUST_VERSION toolchain (temporary)" install_rust
+  run "Building Home Library from source (this takes several minutes)" build
+fi
 run "Creating the service user" create_user
 run "Starting PostgreSQL" start_postgres
 run "Creating the database" create_database
@@ -336,5 +379,5 @@ fi
 run "Creating the service" write_service
 run "Starting Home Library" deploy
 run "Creating the update command" write_update_command
-echo "$COMMIT" >"$VERSION_FILE"
-msg_ok "Home Library ${COMMIT:0:7} is running"
+echo "$VERSION" >"$VERSION_FILE"
+msg_ok "Home Library $LABEL is running"

@@ -1,0 +1,59 @@
+# Push a tag to publish static binaries, which proxmox/install.sh downloads:
+#   git tag v0.1.0 && git push origin v0.1.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUST_VERSION: 1.90.0
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ASSET: home-library-${{ matrix.arch }}-linux
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check that the binary starts
+        run: |
+          cp "target/$TARGET/release/home-library" "$ASSET"
+          PORT=8099 DATABASE_PATH="$RUNNER_TEMP/books.db" "./$ASSET" &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8099/healthz
+          kill $!
+      - run: sha256sum "$ASSET" > "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

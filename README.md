@@ -44,8 +44,9 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
 
 ### Proxmox LXC (no Docker)
 
-Run this on the Proxmox VE host. It creates an unprivileged Debian 13 or Alpine container, builds the
-app in it, and sets up PostgreSQL and a service:
+Run this on the Proxmox VE host. It creates an unprivileged Debian 13 or Alpine container, installs
+the newest [release](https://github.com/martasskv5/home-library/releases) in it, and sets up PostgreSQL
+and a service:
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/martasskv5/home-library/main/proxmox/home-library.sh)"
@@ -66,7 +67,7 @@ Inside the container (`pct enter <id>`):
 
 | | |
 |---|---|
-| Update to the newest `main` | `update` (restores the previous version if the new one does not start) |
+| Update to the newest release | `update` (restores the previous version if the new one does not start) |
 | Configuration | `/etc/home-library/env`, then restart the service |
 | Restart | Debian: `systemctl restart home-library`, Alpine: `rc-service home-library restart` |
 | Logs | Debian: `journalctl -u home-library`, Alpine: `/var/log/home-library.log` |
@@ -74,8 +75,21 @@ Inside the container (`pct enter <id>`):
 
 To use your own certificate, replace `server.crt` and `server.key` in `/etc/home-library/tls` (the key
 must be readable by the group `homelibrary`). The self-signed one is renewed by `update` when it has
-less than 60 days left. In an existing Debian or Alpine container, clone the repository and run
-`HTTPS=yes bash proxmox/install.sh`.
+less than 60 days left. In an existing Debian or Alpine container, download `proxmox/install.sh` and
+run `HTTPS=yes bash install.sh`.
+
+If the repository has no release yet, the app is compiled in the container instead. `var_build=yes`
+(install) and `BUILD=yes update` do that on purpose, to run the newest commit of `main`.
+
+#### Publishing a release
+
+Push a version tag. GitHub Actions then tests the code, builds static `x86_64` and `aarch64` binaries
+and publishes them as a release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ### Docker
 

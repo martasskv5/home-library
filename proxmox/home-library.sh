@@ -10,8 +10,8 @@ set -Eeuo pipefail
 APP="Home Library"
 var_os="${var_os:-debian}" # debian | alpine
 var_cpu="${var_cpu:-2}"
-var_ram="${var_ram:-2048}"
-var_disk="${var_disk:-8}"
+var_ram="${var_ram:-1024}"
+var_disk="${var_disk:-4}"
 var_hostname="${var_hostname:-home-library}"
 var_bridge="${var_bridge:-vmbr0}"
 var_net="${var_net:-dhcp}" # dhcp, or a static address such as 192.168.1.50/24
@@ -23,8 +23,9 @@ var_ctid="${var_ctid:-}"
 var_container_storage="${var_container_storage:-}"
 var_template_storage="${var_template_storage:-}"
 var_tags="${var_tags:-library}"
-var_repo="${var_repo:-https://github.com/martasskv5/home-library.git}"
+var_repo="${var_repo:-martasskv5/home-library}"
 var_branch="${var_branch:-main}"
+var_build="${var_build:-no}" # yes builds the newest commit instead of using a release
 mode="${mode:-}"
 CREATED=no
 
@@ -91,9 +92,9 @@ advanced_settings() {
     debian "Debian 13" alpine "Alpine (smaller)")
   var_ctid=$(ask "CONTAINER ID" "Container ID" "$var_ctid")
   var_hostname=$(ask "HOSTNAME" "Hostname" "$var_hostname")
-  var_disk=$(ask "DISK" "Disk size in GB (the build needs about 4 GB)" "$var_disk")
+  var_disk=$(ask "DISK" "Disk size in GB" "$var_disk")
   var_cpu=$(ask "CPU" "CPU cores" "$var_cpu")
-  var_ram=$(ask "RAM" "Memory in MB (2048 recommended for the build)" "$var_ram")
+  var_ram=$(ask "RAM" "Memory in MB" "$var_ram")
   var_bridge=$(ask "NETWORK" "Network bridge" "$var_bridge")
   var_net=$(ask "NETWORK" "IPv4 address: dhcp, or e.g. 192.168.1.50/24" "$var_net")
   if [[ $var_net != dhcp ]]; then var_gateway=$(ask "NETWORK" "Gateway" "$var_gateway"); fi
@@ -178,22 +179,48 @@ wait_for_network() {
 }
 
 install_app() {
-  local prepare="apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates git"
-  if [[ $var_os == alpine ]]; then prepare="apk add --no-cache bash ca-certificates git"; fi
-  msg_info "Fetching $APP"
+  local prepare="apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl"
+  if [[ $var_os == alpine ]]; then prepare="apk add --no-cache bash ca-certificates curl"; fi
+  msg_info "Preparing the container"
   in_ct /bin/sh -c "export LC_ALL=C; $prepare" >/dev/null
-  in_ct /usr/bin/env git clone --quiet --depth 1 --branch "$var_branch" "$var_repo" /var/tmp/home-library-src
-  msg_ok "Fetched $APP"
-  in_ct /usr/bin/env HTTPS="$var_https" PORT="$var_port" bash /var/tmp/home-library-src/proxmox/install.sh
-  in_ct rm -rf /var/tmp/home-library-src
+  in_ct curl -fsSL --retry 3 "https://github.com/$var_repo/raw/$var_branch/proxmox/install.sh" -o /root/install.sh
+  msg_ok "Prepared the container"
+  in_ct /usr/bin/env HTTPS="$var_https" PORT="$var_port" BUILD="$var_build" REPO="$var_repo" \
+    BRANCH="$var_branch" bash /root/install.sh
+  in_ct rm -f /root/install.sh
+}
+
+# Shown in the Notes panel of the container's Summary page (Markdown).
+set_notes() { # url
+  local restart="systemctl restart home-library" logs="journalctl -u home-library"
+  if [[ $var_os == alpine ]]; then
+    restart="rc-service home-library restart" logs="tail /var/log/home-library.log"
+  fi
+  pct set "$var_ctid" --description "# 📚 $APP
+
+**Open:** [$1]($1)
+
+**Source:** [github.com/$var_repo](https://github.com/$var_repo)
+
+| | |
+|---|---|
+| Update | \`update\` |
+| Restart | \`$restart\` |
+| Logs | \`$logs\` |
+| Configuration | \`/etc/home-library/env\` |
+| Database backup | \`su postgres -s /bin/sh -c 'pg_dump homelibrary' > backup.sql\` |
+
+Run commands inside the container: \`pct enter $var_ctid\`
+" >/dev/null || msg_error "Could not set the container notes."
 }
 
 show_result() {
-  local ip scheme=http
+  local ip url scheme=http
   if [[ $var_https == yes ]]; then scheme=https; fi
   ip=$(in_ct ip -4 -o addr show dev eth0 | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
-  printf '\n  %s%s is ready:%s\n  %s%s://%s:%s%s\n\n' \
-    "$GN" "$APP" "$CL" "$BGN" "$scheme" "$ip" "$var_port" "$CL"
+  url=$scheme://$ip:$var_port
+  set_notes "$url"
+  printf '\n  %s%s is ready:%s\n  %s%s%s\n\n' "$GN" "$APP" "$CL" "$BGN" "$url" "$CL"
   if [[ $var_https == yes ]]; then
     echo "  The certificate is self-signed: accept the browser warning once on each device."
   else
