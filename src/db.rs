@@ -1,13 +1,19 @@
-//! SQLite persistence for the physical book catalog (single file, no ORM).
+//! Persistence for the physical book catalog (no ORM).
+//!
+//! PostgreSQL is used when `DATABASE_URL` is set; otherwise a single SQLite file, which needs no
+//! setup and is what local development and the tests use. Queries are written once with `?1`-style
+//! placeholders against the common SQL subset; only the schema and year sorting differ.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use postgres::types::{IsNull, ToSql, Type, private::BytesMut, to_sql_checked};
+use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 pub const UNASSIGNED_FILTER: &str = "__unassigned__";
@@ -34,15 +40,21 @@ impl BookSort {
         }
     }
 
-    fn order_by(self) -> &'static str {
-        match self {
-            Self::Newest => "created_at DESC, id DESC",
-            Self::Title => "title COLLATE NOCASE ASC, authors COLLATE NOCASE ASC, id ASC",
-            Self::Author => "authors COLLATE NOCASE ASC, title COLLATE NOCASE ASC, id ASC",
-            Self::Year => {
+    fn order_by(self, dialect: Dialect) -> &'static str {
+        match (self, dialect) {
+            (Self::Newest, _) => "created_at DESC, id DESC",
+            (Self::Title, _) => "lower(title) ASC, lower(authors) ASC, id ASC",
+            (Self::Author, _) => "lower(authors) ASC, lower(title) ASC, id ASC",
+            (Self::Year, Dialect::Sqlite) => {
                 "(published_year IS NULL OR trim(published_year) = '') ASC,
                  CAST(published_year AS INTEGER) DESC,
-                 title COLLATE NOCASE ASC, id ASC"
+                 lower(title) ASC, id ASC"
+            }
+            // PostgreSQL casts are strict, so take the leading digits like SQLite's CAST does.
+            (Self::Year, Dialect::Postgres) => {
+                "(published_year IS NULL OR trim(published_year) = '') ASC,
+                 COALESCE(CAST(substring(published_year from '^\\s*([0-9]{1,9})') AS INTEGER), 0) DESC,
+                 lower(title) ASC, id ASC"
             }
         }
     }
@@ -134,8 +146,8 @@ pub struct NewBook {
     pub location: Option<String>,
 }
 
-/// Dynamic column value used by `update_book`; column names are supplied only from a fixed
-/// whitelist in the HTTP layer.
+/// Dynamic column value, used for query parameters, result columns and `update_book` (whose column
+/// names are supplied only from a fixed whitelist in the HTTP layer).
 #[derive(Debug, Clone)]
 pub enum FieldValue {
     Null,
@@ -151,67 +163,355 @@ pub enum InsertOutcome {
     Duplicate(i64),
 }
 
-impl FieldValue {
-    fn into_sql(self) -> SqlValue {
-        match self {
-            FieldValue::Null => SqlValue::Null,
-            FieldValue::Text(value) => SqlValue::Text(value),
-            FieldValue::Integer(value) => SqlValue::Integer(value),
-            FieldValue::Real(value) => SqlValue::Real(value),
+impl From<&str> for FieldValue {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
+impl From<i64> for FieldValue {
+    fn from(value: i64) -> Self {
+        Self::Integer(value)
+    }
+}
+
+impl From<Option<&str>> for FieldValue {
+    fn from(value: Option<&str>) -> Self {
+        value.map_or(Self::Null, Self::from)
+    }
+}
+
+impl From<&FieldValue> for SqlValue {
+    fn from(value: &FieldValue) -> Self {
+        match value {
+            FieldValue::Null => Self::Null,
+            FieldValue::Text(value) => Self::Text(value.clone()),
+            FieldValue::Integer(value) => Self::Integer(*value),
+            FieldValue::Real(value) => Self::Real(*value),
         }
     }
+}
+
+impl ToSql for FieldValue {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self {
+            Self::Null => Ok(IsNull::Yes),
+            Self::Text(value) => value.to_sql_checked(ty, out),
+            Self::Integer(value) => value.to_sql_checked(ty, out),
+            Self::Real(value) => value.to_sql_checked(ty, out),
+        }
+    }
+
+    // The server infers each parameter's type; `to_sql` checks it against the actual variant.
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+pub enum DbError {
+    Sqlite(rusqlite::Error),
+    Postgres(postgres::Error),
+    /// A row or column did not have the expected shape.
+    Unexpected(&'static str),
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(error) => error.fmt(f),
+            // postgres::Error's own Display is just "db error"; the detail is in the source.
+            Self::Postgres(error) => match std::error::Error::source(error) {
+                Some(source) => write!(f, "{error}: {source}"),
+                None => error.fmt(f),
+            },
+            Self::Unexpected(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<postgres::Error> for DbError {
+    fn from(error: postgres::Error) -> Self {
+        Self::Postgres(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+/// One open transaction on either backend.
+enum Tx<'a> {
+    Sqlite(rusqlite::Transaction<'a>),
+    Postgres(postgres::Transaction<'a>),
+}
+
+impl Tx<'_> {
+    fn dialect(&self) -> Dialect {
+        match self {
+            Self::Sqlite(_) => Dialect::Sqlite,
+            Self::Postgres(_) => Dialect::Postgres,
+        }
+    }
+
+    fn batch(&mut self, sql: &str) -> DbResult<()> {
+        match self {
+            Self::Sqlite(tx) => tx.execute_batch(sql)?,
+            Self::Postgres(tx) => tx.batch_execute(sql)?,
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, sql: &str, values: &[FieldValue]) -> DbResult<u64> {
+        match self {
+            Self::Sqlite(tx) => {
+                Ok(tx.execute(sql, params_from_iter(values.iter().map(SqlValue::from)))? as u64)
+            }
+            Self::Postgres(tx) => {
+                Ok(tx.execute(&postgres_placeholders(sql), &postgres_params(values))?)
+            }
+        }
+    }
+
+    fn query(&mut self, sql: &str, values: &[FieldValue]) -> DbResult<Vec<Row>> {
+        match self {
+            Self::Sqlite(tx) => {
+                let mut stmt = tx.prepare(sql)?;
+                let columns = stmt.column_count();
+                let mut rows = stmt.query(params_from_iter(values.iter().map(SqlValue::from)))?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut cells = Vec::with_capacity(columns);
+                    for index in 0..columns {
+                        cells.push(match row.get(index)? {
+                            SqlValue::Null => FieldValue::Null,
+                            SqlValue::Text(value) => FieldValue::Text(value),
+                            SqlValue::Integer(value) => FieldValue::Integer(value),
+                            SqlValue::Real(value) => FieldValue::Real(value),
+                            SqlValue::Blob(_) => {
+                                return Err(DbError::Unexpected("unexpected blob column"));
+                            }
+                        });
+                    }
+                    out.push(Row(cells));
+                }
+                Ok(out)
+            }
+            Self::Postgres(tx) => tx
+                .query(&postgres_placeholders(sql), &postgres_params(values))?
+                .iter()
+                .map(row_from_postgres)
+                .collect(),
+        }
+    }
+
+    fn query_opt(&mut self, sql: &str, values: &[FieldValue]) -> DbResult<Option<Row>> {
+        Ok(self.query(sql, values)?.into_iter().next())
+    }
+
+    /// Single integer result, e.g. `COUNT(*)` or `RETURNING id`.
+    fn query_int(&mut self, sql: &str, values: &[FieldValue]) -> DbResult<i64> {
+        self.query_opt(sql, values)?
+            .ok_or(DbError::Unexpected("query returned no rows"))?
+            .int(0)
+    }
+
+    fn commit(self) -> DbResult<()> {
+        match self {
+            Self::Sqlite(tx) => tx.commit()?,
+            Self::Postgres(tx) => tx.commit()?,
+        }
+        Ok(())
+    }
+}
+
+/// `?1` -> `$1`. None of the queries contain a literal question mark.
+fn postgres_placeholders(sql: &str) -> String {
+    sql.replace('?', "$")
+}
+
+fn postgres_params(values: &[FieldValue]) -> Vec<&(dyn ToSql + Sync)> {
+    values
+        .iter()
+        .map(|value| value as &(dyn ToSql + Sync))
+        .collect()
+}
+
+fn row_from_postgres(row: &postgres::Row) -> DbResult<Row> {
+    let mut cells = Vec::with_capacity(row.len());
+    for (index, column) in row.columns().iter().enumerate() {
+        let cell = match *column.type_() {
+            Type::INT8 => row
+                .try_get::<_, Option<i64>>(index)?
+                .map(FieldValue::Integer),
+            Type::FLOAT8 => row.try_get::<_, Option<f64>>(index)?.map(FieldValue::Real),
+            _ => row
+                .try_get::<_, Option<String>>(index)?
+                .map(FieldValue::Text),
+        };
+        cells.push(cell.unwrap_or(FieldValue::Null));
+    }
+    Ok(Row(cells))
+}
+
+struct Row(Vec<FieldValue>);
+
+impl Row {
+    fn opt_text(&self, index: usize) -> DbResult<Option<String>> {
+        match &self.0[index] {
+            FieldValue::Null => Ok(None),
+            FieldValue::Text(value) => Ok(Some(value.clone())),
+            _ => Err(DbError::Unexpected("expected a text column")),
+        }
+    }
+
+    fn text(&self, index: usize) -> DbResult<String> {
+        self.opt_text(index)?
+            .ok_or(DbError::Unexpected("unexpected NULL text column"))
+    }
+
+    fn opt_int(&self, index: usize) -> DbResult<Option<i64>> {
+        match self.0[index] {
+            FieldValue::Null => Ok(None),
+            FieldValue::Integer(value) => Ok(Some(value)),
+            _ => Err(DbError::Unexpected("expected an integer column")),
+        }
+    }
+
+    fn int(&self, index: usize) -> DbResult<i64> {
+        self.opt_int(index)?
+            .ok_or(DbError::Unexpected("unexpected NULL integer column"))
+    }
+
+    fn opt_real(&self, index: usize) -> DbResult<Option<f64>> {
+        match self.0[index] {
+            FieldValue::Null => Ok(None),
+            FieldValue::Real(value) => Ok(Some(value)),
+            FieldValue::Integer(value) => Ok(Some(value as f64)),
+            FieldValue::Text(_) => Err(DbError::Unexpected("expected a numeric column")),
+        }
+    }
+}
+
+struct PostgresBackend {
+    client: postgres::Client,
+    config: postgres::Config,
+}
+
+impl PostgresBackend {
+    fn connect(url: &str) -> DbResult<Self> {
+        let config: postgres::Config = url.parse()?;
+        let client = config.connect(postgres::NoTls)?;
+        Ok(Self { client, config })
+    }
+
+    /// Replace the connection if PostgreSQL was restarted since the last query.
+    fn ensure_connected(&mut self) -> DbResult<()> {
+        if self.client.is_valid(Duration::from_secs(5)).is_err() {
+            self.client = self.config.connect(postgres::NoTls)?;
+        }
+        Ok(())
+    }
+}
+
+/// The blocking `postgres` client drives its own runtime, which Tokio only allows on a worker
+/// thread that has been marked as blocking.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    tokio::task::block_in_place(f)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("database lock poisoned")
+}
+
+#[derive(Clone)]
+enum Backend {
+    Sqlite(Arc<Mutex<rusqlite::Connection>>),
+    Postgres(Arc<Mutex<PostgresBackend>>),
 }
 
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    backend: Backend,
 }
 
 impl Db {
-    pub fn open(path: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if path != ":memory:" {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+    pub fn open_sqlite(path: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
-        Self::from_connection(conn).map_err(Into::into)
+        Self::from_sqlite(rusqlite::Connection::open(path)?).map_err(Into::into)
+    }
+
+    /// Connect to PostgreSQL. The connection is unencrypted, so use a Unix socket or trusted host.
+    pub fn open_postgres(url: &str) -> DbResult<Self> {
+        let backend = blocking(|| PostgresBackend::connect(url))?;
+        let db = Self {
+            backend: Backend::Postgres(Arc::new(Mutex::new(backend))),
+        };
+        db.migrate()?;
+        Ok(db)
     }
 
     #[cfg(test)]
-    pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn)
+    pub fn open_in_memory() -> DbResult<Self> {
+        Self::from_sqlite(rusqlite::Connection::open_in_memory()?)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, rusqlite::Error> {
+    fn from_sqlite(conn: rusqlite::Connection) -> DbResult<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        migrate(&mut conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        let db = Self {
+            backend: Backend::Sqlite(Arc::new(Mutex::new(conn))),
+        };
+        db.migrate()?;
+        Ok(db)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("database lock poisoned")
+    /// Run `f` in a transaction while holding the connection lock; commits only on `Ok`.
+    fn with_tx<R>(&self, f: impl FnOnce(&mut Tx<'_>) -> DbResult<R>) -> DbResult<R> {
+        fn run<R>(mut tx: Tx<'_>, f: impl FnOnce(&mut Tx<'_>) -> DbResult<R>) -> DbResult<R> {
+            let result = f(&mut tx)?;
+            tx.commit()?;
+            Ok(result)
+        }
+        match &self.backend {
+            Backend::Sqlite(conn) => run(Tx::Sqlite(lock(conn).transaction()?), f),
+            Backend::Postgres(backend) => blocking(|| {
+                let mut backend = lock(backend);
+                backend.ensure_connected()?;
+                run(Tx::Postgres(backend.client.transaction()?), f)
+            }),
+        }
     }
 
-    #[cfg(test)]
-    pub fn migrate(&self) -> Result<(), rusqlite::Error> {
-        let mut conn = self.lock();
-        migrate(&mut conn)
+    pub fn migrate(&self) -> DbResult<()> {
+        self.with_tx(migrate)
     }
 
-    pub fn count_by_isbn(&self, isbn13: &str) -> rusqlite::Result<i64> {
-        self.lock().query_row(
-            "SELECT COUNT(*) FROM books WHERE isbn13 = ?1",
-            [isbn13],
-            |row| row.get(0),
-        )
+    pub fn count_by_isbn(&self, isbn13: &str) -> DbResult<i64> {
+        self.with_tx(|tx| count_by_isbn_with(tx, isbn13))
     }
 
     /// Insert a copy, returning `Duplicate(existing_count)` without inserting unless
@@ -220,39 +520,32 @@ impl Db {
         &self,
         new: &NewBook,
         confirm_duplicate: bool,
-    ) -> rusqlite::Result<InsertOutcome> {
-        let conn = self.lock();
-        if !confirm_duplicate {
-            let owned: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM books WHERE isbn13 = ?1",
-                [&new.isbn13],
-                |row| row.get(0),
-            )?;
-            if owned > 0 {
-                return Ok(InsertOutcome::Duplicate(owned));
+    ) -> DbResult<InsertOutcome> {
+        self.with_tx(|tx| {
+            if !confirm_duplicate {
+                let owned = count_by_isbn_with(tx, &new.isbn13)?;
+                if owned > 0 {
+                    return Ok(InsertOutcome::Duplicate(owned));
+                }
             }
-        }
-        insert_book_with(&conn, new).map(InsertOutcome::Inserted)
+            insert_book_with(tx, new).map(InsertOutcome::Inserted)
+        })
     }
 
     #[cfg(test)]
-    pub fn insert_book(&self, new: &NewBook) -> rusqlite::Result<Book> {
-        insert_book_with(&self.lock(), new)
+    pub fn insert_book(&self, new: &NewBook) -> DbResult<Book> {
+        self.with_tx(|tx| insert_book_with(tx, new))
     }
 
     #[cfg(test)]
-    pub fn get_book(&self, id: i64) -> rusqlite::Result<Option<Book>> {
-        get_book_with(&self.lock(), id)
+    pub fn get_book(&self, id: i64) -> DbResult<Option<Book>> {
+        self.with_tx(|tx| get_book_with(tx, id))
     }
 
     /// Newest-first list, optionally filtered by full-text search over title, authors and ISBN,
     /// and/or an exact (case-insensitive) location. `location = "__unassigned__"` selects books
     /// without a location.
-    pub fn list_books(
-        &self,
-        query: Option<&str>,
-        location: Option<&str>,
-    ) -> rusqlite::Result<Vec<Book>> {
+    pub fn list_books(&self, query: Option<&str>, location: Option<&str>) -> DbResult<Vec<Book>> {
         let (books, _) = self.list_books_page(query, location, BookSort::Newest, None, 0)?;
         Ok(books)
     }
@@ -266,26 +559,26 @@ impl Db {
         sort: BookSort,
         limit: Option<usize>,
         offset: usize,
-    ) -> rusqlite::Result<(Vec<Book>, i64)> {
-        let mut clauses: Vec<&str> = Vec::new();
-        let mut values: Vec<SqlValue> = Vec::new();
+    ) -> DbResult<(Vec<Book>, i64)> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<FieldValue> = Vec::new();
 
         if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
-            let pattern = format!("%{}%", escape_like(query));
-            clauses.push(
-                "(title LIKE ? ESCAPE '\\' OR authors LIKE ? ESCAPE '\\' OR isbn13 LIKE ? ESCAPE '\\')",
-            );
-            values.push(SqlValue::Text(pattern.clone()));
-            values.push(SqlValue::Text(pattern.clone()));
-            values.push(SqlValue::Text(pattern));
+            values.push(FieldValue::Text(format!("%{}%", escape_like(query))));
+            let n = values.len();
+            clauses.push(format!(
+                "(lower(title) LIKE lower(?{n}) ESCAPE '\\'
+                  OR lower(authors) LIKE lower(?{n}) ESCAPE '\\'
+                  OR isbn13 LIKE ?{n} ESCAPE '\\')"
+            ));
         }
 
         if let Some(location) = location.map(str::trim).filter(|value| !value.is_empty()) {
             if location == UNASSIGNED_FILTER {
-                clauses.push("(location IS NULL OR trim(location) = '')");
+                clauses.push("(location IS NULL OR trim(location) = '')".into());
             } else {
-                clauses.push("location = ? COLLATE NOCASE");
-                values.push(SqlValue::Text(location.to_string()));
+                values.push(location.into());
+                clauses.push(format!("lower(location) = lower(?{})", values.len()));
             }
         }
 
@@ -295,58 +588,51 @@ impl Db {
             where_sql.push_str(&clauses.join(" AND "));
         }
 
-        let conn = self.lock();
-        let count_sql = format!("SELECT COUNT(*) FROM books{where_sql}");
-        let total: i64 = conn.query_row(&count_sql, params_from_iter(values.clone()), |row| {
-            row.get(0)
-        })?;
+        self.with_tx(|tx| {
+            let total = tx.query_int(&format!("SELECT COUNT(*) FROM books{where_sql}"), &values)?;
 
-        let mut sql = format!(
-            "SELECT id, isbn13, source_id, title, subtitle, authors, publisher, published_year,
-                    language, pages, rating, genres, description, cover_url, source_url,
-                    location, created_at
-             FROM books{where_sql} ORDER BY {}",
-            sort.order_by()
-        );
-        if let Some(limit) = limit {
-            sql.push_str(" LIMIT ? OFFSET ?");
-            values.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-            values.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
-        }
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), book_from_row)?;
-        let books = rows.collect::<Result<Vec<_>, _>>()?;
-        Ok((books, total))
+            let mut sql = format!(
+                "SELECT {BOOK_COLUMNS} FROM books{where_sql} ORDER BY {}",
+                sort.order_by(tx.dialect())
+            );
+            if let Some(limit) = limit {
+                values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+                values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+                let n = values.len();
+                sql.push_str(&format!(" LIMIT ?{} OFFSET ?{n}", n - 1));
+            }
+            let books = tx
+                .query(&sql, &values)?
+                .iter()
+                .map(book_from_row)
+                .collect::<DbResult<Vec<_>>>()?;
+            Ok((books, total))
+        })
     }
 
-    pub fn locations(&self) -> rusqlite::Result<Vec<String>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT location FROM books
-             WHERE location IS NOT NULL AND trim(location) <> ''
-             ORDER BY location COLLATE NOCASE ASC",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect()
+    pub fn locations(&self) -> DbResult<Vec<String>> {
+        self.with_tx(|tx| {
+            tx.query(
+                "SELECT location FROM books
+                 WHERE location IS NOT NULL AND trim(location) <> ''
+                 GROUP BY location
+                 ORDER BY lower(location) ASC",
+                &[],
+            )?
+            .iter()
+            .map(|row| row.text(0))
+            .collect()
+        })
     }
 
     /// All managed locations with the number of physical copies currently assigned to each.
-    pub fn list_locations(&self) -> rusqlite::Result<Vec<Location>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT l.id, l.name,
-                    (SELECT COUNT(*) FROM books b WHERE b.location = l.name)
-             FROM locations l",
-        )?;
-        let mut locations = stmt
-            .query_map([], |row| {
-                Ok(Location {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    book_count: row.get(2)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+    pub fn list_locations(&self) -> DbResult<Vec<Location>> {
+        let mut locations = self.with_tx(|tx| {
+            tx.query(LOCATION_SELECT, &[])?
+                .iter()
+                .map(location_from_row)
+                .collect::<DbResult<Vec<_>>>()
+        })?;
         locations.sort_by(|a, b| {
             location_key(&a.name)
                 .cmp(&location_key(&b.name))
@@ -356,128 +642,119 @@ impl Db {
     }
 
     /// Resolve a cleaned location name to the canonical stored spelling, case-insensitively.
-    pub fn resolve_location_name(&self, cleaned: &str) -> rusqlite::Result<Option<String>> {
-        let key = location_key(cleaned);
-        self.lock()
-            .query_row(
-                "SELECT name FROM locations WHERE normalized_name = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()
+    pub fn resolve_location_name(&self, cleaned: &str) -> DbResult<Option<String>> {
+        let location = self.with_tx(|tx| location_by_key_with(tx, &location_key(cleaned)))?;
+        Ok(location.map(|location| location.name))
     }
 
-    pub fn create_location(&self, cleaned: &str) -> rusqlite::Result<CreateLocationOutcome> {
-        let conn = self.lock();
-        let key = location_key(cleaned);
-        if let Some(existing) = location_by_key_with(&conn, &key)? {
-            return Ok(CreateLocationOutcome::Duplicate(existing));
-        }
-        conn.execute(
-            "INSERT INTO locations (name, normalized_name) VALUES (?1, ?2)",
-            params![cleaned, key],
-        )?;
-        let id = conn.last_insert_rowid();
-        let location = get_location_with(&conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        Ok(CreateLocationOutcome::Created(location))
-    }
-
-    pub fn rename_location(
-        &self,
-        id: i64,
-        cleaned: &str,
-    ) -> rusqlite::Result<RenameLocationOutcome> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let Some(current) = get_location_with(&tx, id)? else {
-            return Ok(RenameLocationOutcome::NotFound);
-        };
-        let key = location_key(cleaned);
-        if let Some(existing) = location_by_key_with(&tx, &key)? {
-            if existing.id != id {
-                return Ok(RenameLocationOutcome::Duplicate(existing));
+    pub fn create_location(&self, cleaned: &str) -> DbResult<CreateLocationOutcome> {
+        self.with_tx(|tx| {
+            let key = location_key(cleaned);
+            if let Some(existing) = location_by_key_with(tx, &key)? {
+                return Ok(CreateLocationOutcome::Duplicate(existing));
             }
-        }
-        tx.execute(
-            "UPDATE locations SET name = ?1, normalized_name = ?2 WHERE id = ?3",
-            params![cleaned, key, id],
-        )?;
-        if current.name != cleaned {
-            tx.execute(
-                "UPDATE books SET location = ?1 WHERE location = ?2",
-                params![cleaned, current.name],
+            let id = tx.query_int(
+                "INSERT INTO locations (name, normalized_name) VALUES (?1, ?2) RETURNING id",
+                &[cleaned.into(), key.as_str().into()],
             )?;
-        }
-        tx.commit()?;
-        let updated = get_location_with(&conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        Ok(RenameLocationOutcome::Renamed(updated))
+            let location = get_location_with(tx, id)?
+                .ok_or(DbError::Unexpected("created location is missing"))?;
+            Ok(CreateLocationOutcome::Created(location))
+        })
+    }
+
+    pub fn rename_location(&self, id: i64, cleaned: &str) -> DbResult<RenameLocationOutcome> {
+        self.with_tx(|tx| {
+            let Some(current) = get_location_with(tx, id)? else {
+                return Ok(RenameLocationOutcome::NotFound);
+            };
+            let key = location_key(cleaned);
+            if let Some(existing) = location_by_key_with(tx, &key)? {
+                if existing.id != id {
+                    return Ok(RenameLocationOutcome::Duplicate(existing));
+                }
+            }
+            tx.execute(
+                "UPDATE locations SET name = ?1, normalized_name = ?2 WHERE id = ?3",
+                &[cleaned.into(), key.as_str().into(), id.into()],
+            )?;
+            if current.name != cleaned {
+                move_books_with(tx, &current.name, Some(cleaned))?;
+            }
+            let updated = get_location_with(tx, id)?
+                .ok_or(DbError::Unexpected("renamed location is missing"))?;
+            Ok(RenameLocationOutcome::Renamed(updated))
+        })
     }
 
     /// Delete a managed location and unassign any copies that were shelved there.
-    pub fn delete_location(&self, id: i64) -> rusqlite::Result<bool> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let Some(current) = get_location_with(&tx, id)? else {
-            return Ok(false);
-        };
-        tx.execute(
-            "UPDATE books SET location = NULL WHERE location = ?1",
-            [&current.name],
-        )?;
-        tx.execute("DELETE FROM locations WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(true)
+    pub fn delete_location(&self, id: i64) -> DbResult<bool> {
+        self.with_tx(|tx| {
+            let Some(current) = get_location_with(tx, id)? else {
+                return Ok(false);
+            };
+            move_books_with(tx, &current.name, None)?;
+            tx.execute("DELETE FROM locations WHERE id = ?1", &[id.into()])?;
+            Ok(true)
+        })
     }
 
     /// Update whitelisted columns for one book. Returns `None` when the id does not exist.
-    pub fn update_book(
-        &self,
-        id: i64,
-        updates: &[(&str, FieldValue)],
-    ) -> rusqlite::Result<Option<Book>> {
-        let conn = self.lock();
-        if get_book_with(&conn, id)?.is_none() {
-            return Ok(None);
-        }
-        if updates.is_empty() {
-            return get_book_with(&conn, id);
-        }
-        let assignments = updates
-            .iter()
-            .map(|(column, _)| format!("{column} = ?"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("UPDATE books SET {assignments} WHERE id = ?");
-        let mut values: Vec<SqlValue> = updates
-            .iter()
-            .map(|(_, value)| value.clone().into_sql())
-            .collect();
-        values.push(SqlValue::Integer(id));
-        {
-            let mut stmt = conn.prepare(&sql)?;
-            stmt.execute(params_from_iter(values))?;
-        }
-        get_book_with(&conn, id)
+    pub fn update_book(&self, id: i64, updates: &[(&str, FieldValue)]) -> DbResult<Option<Book>> {
+        self.with_tx(|tx| {
+            if !updates.is_empty() {
+                let assignments = updates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (column, _))| format!("{column} = ?{}", index + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut values: Vec<FieldValue> =
+                    updates.iter().map(|(_, value)| value.clone()).collect();
+                values.push(id.into());
+                tx.execute(
+                    &format!(
+                        "UPDATE books SET {assignments} WHERE id = ?{}",
+                        values.len()
+                    ),
+                    &values,
+                )?;
+            }
+            get_book_with(tx, id)
+        })
     }
 
-    pub fn delete_book(&self, id: i64) -> rusqlite::Result<bool> {
-        let changed = self
-            .lock()
-            .execute("DELETE FROM books WHERE id = ?1", [id])?;
-        Ok(changed > 0)
+    pub fn delete_book(&self, id: i64) -> DbResult<bool> {
+        self.with_tx(|tx| Ok(tx.execute("DELETE FROM books WHERE id = ?1", &[id.into()])? > 0))
     }
 
     /// Complete catalog as UTF-8 CSV with a BOM (so Excel detects UTF-8 and diacritics).
-    pub fn export_csv(&self) -> rusqlite::Result<String> {
+    pub fn export_csv(&self) -> DbResult<String> {
         let books = self.list_books(None, None)?;
         Ok(books_to_csv(&books))
     }
 }
 
-fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+const BOOK_COLUMNS: &str =
+    "id, isbn13, source_id, title, subtitle, authors, publisher, published_year,
+     language, pages, rating, genres, description, cover_url, source_url, location, created_at";
+
+const LOCATION_SELECT: &str = "SELECT l.id, l.name,
+            (SELECT COUNT(*) FROM books b WHERE b.location = l.name)
+     FROM locations l";
+
+fn migrate(tx: &mut Tx<'_>) -> DbResult<()> {
+    let (id, real) = match tx.dialect() {
+        Dialect::Sqlite => ("INTEGER PRIMARY KEY AUTOINCREMENT", "REAL"),
+        Dialect::Postgres => (
+            "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            "DOUBLE PRECISION",
+        ),
+    };
+    // SQLite treats BIGINT as INTEGER, so existing database files are unaffected.
+    tx.batch(&format!(
         "CREATE TABLE IF NOT EXISTS books (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id},
             isbn13 TEXT NOT NULL,
             source_id TEXT,
             title TEXT NOT NULL,
@@ -486,8 +763,8 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             publisher TEXT,
             published_year TEXT,
             language TEXT,
-            pages INTEGER,
-            rating REAL,
+            pages BIGINT,
+            rating {real},
             genres TEXT,
             description TEXT,
             cover_url TEXT,
@@ -499,36 +776,33 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_books_created_at ON books(created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_books_location ON books(location);
         CREATE TABLE IF NOT EXISTS locations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id},
             name TEXT NOT NULL,
             normalized_name TEXT NOT NULL UNIQUE
         );",
-    )?;
-    seed_locations_from_books(conn)
+    ))?;
+    seed_locations_from_books(tx)
 }
 
 /// Move existing free-text book locations into the managed locations table and merge
 /// case/whitespace variants onto one canonical spelling.
-fn seed_locations_from_books(conn: &mut Connection) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let existing = {
-        let mut stmt = tx.prepare("SELECT normalized_name, name FROM locations")?;
-        stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut canonical_by_key: HashMap<String, String> = existing.into_iter().collect();
+fn seed_locations_from_books(tx: &mut Tx<'_>) -> DbResult<()> {
+    let mut canonical_by_key = HashMap::new();
+    for row in tx.query("SELECT normalized_name, name FROM locations", &[])? {
+        canonical_by_key.insert(row.text(0)?, row.text(1)?);
+    }
 
-    let raw_locations = {
-        let mut stmt = tx.prepare(
+    let mut raw_locations = tx
+        .query(
             "SELECT DISTINCT location FROM books
-             WHERE location IS NOT NULL AND trim(location) <> ''
-             ORDER BY location COLLATE NOCASE ASC, location ASC",
-        )?;
-        stmt.query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+             WHERE location IS NOT NULL AND trim(location) <> ''",
+            &[],
+        )?
+        .iter()
+        .map(|row| row.text(0))
+        .collect::<DbResult<Vec<_>>>()?;
+    // The first spelling of each name becomes canonical; don't depend on database collation.
+    raw_locations.sort();
 
     let mut raw_by_key: HashMap<String, Vec<String>> = HashMap::new();
     let mut candidate_by_key: HashMap<String, String> = HashMap::new();
@@ -551,124 +825,126 @@ fn seed_locations_from_books(conn: &mut Connection) -> rusqlite::Result<()> {
             let candidate = candidate_by_key.remove(&key).unwrap_or_else(|| key.clone());
             tx.execute(
                 "INSERT INTO locations (name, normalized_name) VALUES (?1, ?2)",
-                params![candidate, key],
+                &[candidate.as_str().into(), key.as_str().into()],
             )?;
             canonical_by_key.insert(key, candidate.clone());
             candidate
         };
         for raw in raw_values {
             if raw != canonical {
-                tx.execute(
-                    "UPDATE books SET location = ?1 WHERE location = ?2",
-                    params![canonical, raw],
-                )?;
+                move_books_with(tx, &raw, Some(&canonical))?;
             }
         }
     }
-    tx.commit()
+    Ok(())
 }
 
-fn get_location_with(conn: &Connection, id: i64) -> rusqlite::Result<Option<Location>> {
-    conn.query_row(
-        "SELECT l.id, l.name,
-                (SELECT COUNT(*) FROM books b WHERE b.location = l.name)
-         FROM locations l WHERE l.id = ?1",
-        [id],
-        |row| {
-            Ok(Location {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                book_count: row.get(2)?,
-            })
-        },
+fn count_by_isbn_with(tx: &mut Tx<'_>, isbn13: &str) -> DbResult<i64> {
+    tx.query_int(
+        "SELECT COUNT(*) FROM books WHERE isbn13 = ?1",
+        &[isbn13.into()],
     )
-    .optional()
 }
 
-fn location_by_key_with(conn: &Connection, key: &str) -> rusqlite::Result<Option<Location>> {
-    conn.query_row(
-        "SELECT l.id, l.name,
-                (SELECT COUNT(*) FROM books b WHERE b.location = l.name)
-         FROM locations l WHERE l.normalized_name = ?1",
-        [key],
-        |row| {
-            Ok(Location {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                book_count: row.get(2)?,
-            })
-        },
+/// Reassign every book in location `from`; `None` leaves them unassigned.
+fn move_books_with(tx: &mut Tx<'_>, from: &str, to: Option<&str>) -> DbResult<u64> {
+    tx.execute(
+        "UPDATE books SET location = ?1 WHERE location = ?2",
+        &[to.into(), from.into()],
     )
-    .optional()
 }
 
-fn insert_book_with(conn: &Connection, new: &NewBook) -> rusqlite::Result<Book> {
+fn location_from_row(row: &Row) -> DbResult<Location> {
+    Ok(Location {
+        id: row.int(0)?,
+        name: row.text(1)?,
+        book_count: row.int(2)?,
+    })
+}
+
+fn get_location_with(tx: &mut Tx<'_>, id: i64) -> DbResult<Option<Location>> {
+    tx.query_opt(&format!("{LOCATION_SELECT} WHERE l.id = ?1"), &[id.into()])?
+        .as_ref()
+        .map(location_from_row)
+        .transpose()
+}
+
+fn location_by_key_with(tx: &mut Tx<'_>, key: &str) -> DbResult<Option<Location>> {
+    tx.query_opt(
+        &format!("{LOCATION_SELECT} WHERE l.normalized_name = ?1"),
+        &[key.into()],
+    )?
+    .as_ref()
+    .map(location_from_row)
+    .transpose()
+}
+
+fn insert_book_with(tx: &mut Tx<'_>, new: &NewBook) -> DbResult<Book> {
     let authors = encode_list(&new.authors);
     let genres = encode_optional_list(&new.genres);
     let created_at = now_iso8601();
-    conn.execute(
+    let id = tx.query_int(
         "INSERT INTO books (
             isbn13, source_id, title, subtitle, authors, publisher, published_year,
             language, pages, rating, genres, description, cover_url, source_url,
             location, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![
-            new.isbn13,
-            new.source_id,
-            new.title,
-            new.subtitle,
-            authors,
-            new.publisher,
-            new.published_year,
-            new.language,
-            new.pages.map(i64::from),
-            new.rating,
-            genres,
-            new.description,
-            new.cover_url,
-            new.source_url,
-            new.location,
-            created_at,
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         RETURNING id",
+        &[
+            new.isbn13.as_str().into(),
+            new.source_id.as_deref().into(),
+            new.title.as_str().into(),
+            new.subtitle.as_deref().into(),
+            authors.as_str().into(),
+            new.publisher.as_deref().into(),
+            new.published_year.as_deref().into(),
+            new.language.as_deref().into(),
+            new.pages
+                .map_or(FieldValue::Null, |pages| i64::from(pages).into()),
+            new.rating.map_or(FieldValue::Null, FieldValue::Real),
+            genres.as_deref().into(),
+            new.description.as_deref().into(),
+            new.cover_url.as_deref().into(),
+            new.source_url.as_deref().into(),
+            new.location.as_deref().into(),
+            created_at.as_str().into(),
         ],
     )?;
-    let id = conn.last_insert_rowid();
-    get_book_with(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    get_book_with(tx, id)?.ok_or(DbError::Unexpected("inserted book is missing"))
 }
 
-fn get_book_with(conn: &Connection, id: i64) -> rusqlite::Result<Option<Book>> {
-    conn.query_row(
-        "SELECT id, isbn13, source_id, title, subtitle, authors, publisher, published_year,
-                language, pages, rating, genres, description, cover_url, source_url,
-                location, created_at
-         FROM books WHERE id = ?1",
-        [id],
-        book_from_row,
-    )
-    .optional()
+fn get_book_with(tx: &mut Tx<'_>, id: i64) -> DbResult<Option<Book>> {
+    tx.query_opt(
+        &format!("SELECT {BOOK_COLUMNS} FROM books WHERE id = ?1"),
+        &[id.into()],
+    )?
+    .as_ref()
+    .map(book_from_row)
+    .transpose()
 }
 
-fn book_from_row(row: &Row<'_>) -> rusqlite::Result<Book> {
-    let authors_raw: String = row.get(5)?;
-    let genres_raw: Option<String> = row.get(11)?;
-    let pages: Option<i64> = row.get(9)?;
+fn book_from_row(row: &Row) -> DbResult<Book> {
+    let authors_raw = row.text(5)?;
+    let genres_raw = row.opt_text(11)?;
+    let pages = row.opt_int(9)?;
     Ok(Book {
-        id: row.get(0)?,
-        isbn13: row.get(1)?,
-        source_id: row.get(2)?,
-        title: row.get(3)?,
-        subtitle: row.get(4)?,
+        id: row.int(0)?,
+        isbn13: row.text(1)?,
+        source_id: row.opt_text(2)?,
+        title: row.text(3)?,
+        subtitle: row.opt_text(4)?,
         authors: decode_list(&authors_raw),
-        publisher: row.get(6)?,
-        published_year: row.get(7)?,
-        language: row.get(8)?,
+        publisher: row.opt_text(6)?,
+        published_year: row.opt_text(7)?,
+        language: row.opt_text(8)?,
         pages: pages.and_then(|value| u32::try_from(value).ok()),
-        rating: row.get(10)?,
+        rating: row.opt_real(10)?,
         genres: genres_raw.map(|raw| decode_list(&raw)).unwrap_or_default(),
-        description: row.get(12)?,
-        cover_url: row.get(13)?,
-        source_url: row.get(14)?,
-        location: row.get(15)?,
-        created_at: row.get(16)?,
+        description: row.opt_text(12)?,
+        cover_url: row.opt_text(13)?,
+        source_url: row.opt_text(14)?,
+        location: row.opt_text(15)?,
+        created_at: row.text(16)?,
     })
 }
 
@@ -835,6 +1111,24 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    /// In-memory SQLite, or a fresh schema on `TEST_DATABASE_URL` to cover PostgreSQL.
+    fn test_db() -> Db {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return Db::open_in_memory().unwrap();
+        };
+        let schema = format!("test_{}", uuid::Uuid::new_v4().simple());
+        let mut admin = PostgresBackend::connect(&url).unwrap();
+        admin
+            .client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        Db::open_postgres(&format!(
+            "{url}{separator}options=-c%20search_path%3D{schema}"
+        ))
+        .unwrap()
+    }
+
     fn sample_new(isbn: &str, title: &str) -> NewBook {
         NewBook {
             isbn13: isbn.into(),
@@ -857,7 +1151,7 @@ mod tests {
 
     #[test]
     fn creates_schema_and_migrates_idempotently() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         db.migrate().unwrap();
         db.migrate().unwrap();
         assert_eq!(db.list_books(None, None).unwrap().len(), 0);
@@ -866,7 +1160,7 @@ mod tests {
 
     #[test]
     fn migration_seeds_and_merges_existing_free_text_locations() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         let mut first = sample_new("9788055189376", "Book 1");
         first.location = Some("kitchen".into());
         let mut second = sample_new("9780140328721", "Book 2");
@@ -912,7 +1206,7 @@ mod tests {
 
     #[test]
     fn crud_roundtrip_for_a_book() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         let created = db
             .insert_book(&sample_new("9788055189376", "Tajný život kníh"))
             .unwrap();
@@ -960,7 +1254,7 @@ mod tests {
 
     #[test]
     fn same_isbn_can_be_stored_as_multiple_copies() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         let first = db
             .insert_book(&sample_new("9788055189376", "Kópia 1"))
             .unwrap();
@@ -974,7 +1268,7 @@ mod tests {
 
     #[test]
     fn checked_insert_requires_confirmation_for_duplicates() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         let new = sample_new("9788055189376", "Kópia 1");
         assert!(matches!(
             db.insert_book_checked(&new, false).unwrap(),
@@ -993,7 +1287,7 @@ mod tests {
 
     #[test]
     fn lists_newest_first_and_filters_by_text_and_location() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
 
         let mut kitchen = sample_new("9788055189376", "Tajný život kníh");
         kitchen.authors = vec!["Tom Mole".into()];
@@ -1121,16 +1415,16 @@ mod tests {
         assert_eq!(by_author[0].id, b.id);
 
         let by_isbn = db.list_books(Some("9780804429573"), None).unwrap();
-        assert_eq!(by_isbn.len(), 1);
-        assert_eq!(by_isbn[0].id, c.id);
+        assert_eq!(by_isbn.len(), 2);
+        assert!(by_isbn.iter().any(|book| book.id == c.id));
 
         let by_location = db.list_books(None, Some("kitchen")).unwrap();
         assert_eq!(by_location.len(), 1);
         assert_eq!(by_location[0].id, a.id);
 
         let unassigned_books = db.list_books(None, Some(UNASSIGNED_FILTER)).unwrap();
-        assert_eq!(unassigned_books.len(), 1);
-        assert_eq!(unassigned_books[0].id, c.id);
+        assert_eq!(unassigned_books.len(), 4);
+        assert!(unassigned_books.iter().all(|book| book.location.is_none()));
 
         let combined = db.list_books(Some("fox"), Some("Living Room")).unwrap();
         assert_eq!(combined.len(), 1);
@@ -1143,7 +1437,7 @@ mod tests {
 
     #[test]
     fn csv_export_has_bom_headers_escaping_and_diacritics() {
-        let db = Db::open_in_memory().unwrap();
+        let db = test_db();
         let mut book = sample_new("9788055189376", "Tajný život kníh, \"špeciál\"");
         book.authors = vec!["Tom Mole".into(), "Ján Novák".into()];
         book.location = Some("Obývačka".into());

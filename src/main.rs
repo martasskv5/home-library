@@ -1,4 +1,4 @@
-//! Self-hosted physical book catalog with ISBN lookup and SQLite persistence.
+//! Self-hosted physical book catalog with ISBN lookup, stored in PostgreSQL or SQLite.
 
 mod db;
 mod isbn;
@@ -19,12 +19,13 @@ use axum::extract::{Multipart, Path, Query as QueryParams, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use db::{
-    BookSort, CreateLocationOutcome, Db, FieldValue, InsertOutcome, Location, NewBook,
+    BookSort, CreateLocationOutcome, Db, DbError, FieldValue, InsertOutcome, Location, NewBook,
     RenameLocationOutcome, clean_location_name,
 };
 use isbn::{IsbnError, normalize_to_isbn13};
@@ -46,32 +47,73 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8080);
-    let database_path = std::env::var("DATABASE_PATH")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_DATABASE_PATH.to_string());
-    let site = std::env::var("DATABAZEKNIH_SITE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| SITE.to_string());
-    let openlibrary_site = std::env::var("OPENLIBRARY_SITE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| openlibrary::OPEN_LIBRARY_SITE.to_string());
+    let site = env_value("DATABAZEKNIH_SITE").unwrap_or_else(|| SITE.to_string());
+    let openlibrary_site =
+        env_value("OPENLIBRARY_SITE").unwrap_or_else(|| openlibrary::OPEN_LIBRARY_SITE.to_string());
 
-    let db = Db::open(&database_path).unwrap_or_else(|error| {
-        eprintln!("[home-library] could not open database {database_path}: {error}");
-        std::process::exit(1);
-    });
-    let lookup = MetadataService::new(&site, &openlibrary_site);
+    // Never log DATABASE_URL: it may contain a password.
+    let (db, database) = match env_value("DATABASE_URL") {
+        Some(url) => {
+            let db = Db::open_postgres(&url)
+                .unwrap_or_else(|error| fail(format!("could not open PostgreSQL: {error}")));
+            (db, "postgresql".to_string())
+        }
+        None => {
+            let path =
+                env_value("DATABASE_PATH").unwrap_or_else(|| DEFAULT_DATABASE_PATH.to_string());
+            let db = Db::open_sqlite(&path)
+                .unwrap_or_else(|error| fail(format!("could not open database {path}: {error}")));
+            (db, path)
+        }
+    };
+    let app = routes(db, MetadataService::new(&site, &openlibrary_site));
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .expect("could not bind the port");
-    eprintln!("[home-library] listening on :{port} database={database_path}");
-    axum::serve(listener, routes(db, lookup))
-        .await
-        .expect("server stopped");
+    let tls = match (env_value("TLS_CERT"), env_value("TLS_KEY")) {
+        (Some(cert), Some(key)) => {
+            let config = RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .unwrap_or_else(|error| {
+                    fail(format!(
+                        "could not load TLS files {cert} and {key}: {error}"
+                    ))
+                });
+            Some(config)
+        }
+        (None, None) => None,
+        _ => fail("TLS_CERT and TLS_KEY must be set together".into()),
+    };
+
+    let listener = std::net::TcpListener::bind(("0.0.0.0", port))
+        .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+        .unwrap_or_else(|error| fail(format!("could not bind port {port}: {error}")));
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("[home-library] listening on {scheme}://0.0.0.0:{port} database={database}");
+    match tls {
+        Some(config) => {
+            axum_server::from_tcp_rustls(listener, config)
+                .expect("could not start the TLS listener")
+                .serve(app.into_make_service())
+                .await
+        }
+        None => {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .expect("could not start the HTTP listener");
+            axum::serve(listener, app).await
+        }
+    }
+    .expect("server stopped");
+}
+
+/// Environment variable, treating blank values as unset.
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn fail(message: String) -> ! {
+    eprintln!("[home-library] {message}");
+    std::process::exit(1);
 }
 
 fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
@@ -952,7 +994,7 @@ fn duplicate_error(owned: i64) -> Response {
         .into_response()
 }
 
-fn database_error(error: rusqlite::Error) -> Response {
+fn database_error(error: DbError) -> Response {
     eprintln!("[home-library] database error: {error}");
     api_error(
         StatusCode::INTERNAL_SERVER_ERROR,

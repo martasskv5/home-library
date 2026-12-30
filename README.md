@@ -1,8 +1,8 @@
 # Home Library
 
-A small self-hosted **physical book catalog** written in Rust. It runs as a single static container
-on `linux/amd64` and `linux/arm64`, listens on plain HTTP at `0.0.0.0:8080`, and stores everything
-in one SQLite file (`/data/books.db` by default). The browser UI is embedded in the binary and
+A small self-hosted **physical book catalog** written in Rust. It runs in a Proxmox LXC container or
+as a Docker image on `linux/amd64` and `linux/arm64`, and listens on `0.0.0.0:8080`. Data lives in
+PostgreSQL, or in one SQLite file (`/data/books.db` by default) when no PostgreSQL is configured. The browser UI is embedded in the binary and
 works on phones and desktops — there is no separate mobile app and no CDN dependency.
 
 ## Features
@@ -12,8 +12,8 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
   - Falls back to the bundled `html5-qrcode` library for browsers without native support (including
     iOS Safari). The library is compiled into the binary and served locally at
     `/assets/html5-qrcode.min.js`, so it works offline/on a LAN.
-  - Camera access requires a secure context (`https://` or `http://localhost`). Put the container
-    behind an HTTPS reverse proxy for phone use.
+  - Camera access requires a secure context (`https://` or `http://localhost`). For phone use, put
+    the app behind an HTTPS reverse proxy or let it serve HTTPS itself (`TLS_CERT`/`TLS_KEY`).
 - **Manual ISBN entry** beside the scan button. USB/Bluetooth barcode scanners that type digits and
   send `Enter` work directly in the ISBN box.
 - **Metadata lookup** from [databazeknih.cz](https://www.databazeknih.cz) with the existing scraper:
@@ -36,12 +36,48 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
   text search over title/authors/ISBN, sorting (newest, title, author, year), location filter pills
   (`All`, `Unassigned`, and each managed location), inline location editing, delete, and UTF-8 CSV
   export with BOM for Excel.
-- **SQLite** via `rusqlite` with the `bundled` feature; schema migrations run automatically on
-  startup. No external C libraries are needed for cross-compilation.
+- **PostgreSQL** for deployments (`DATABASE_URL`), **SQLite** for development and simple setups (via
+  `rusqlite` with the `bundled` feature). Schema migrations run automatically on startup. No external
+  C libraries are needed for cross-compilation.
 
 ## Running
 
-### Docker (recommended)
+### Proxmox LXC (no Docker)
+
+Run this on the Proxmox VE host. It creates an unprivileged Debian 13 or Alpine container, builds the
+app in it, and sets up PostgreSQL and a service:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/martasskv5/home-library/main/proxmox/home-library.sh)"
+```
+
+It asks whether an HTTPS reverse proxy will sit in front. If not, it creates a self-signed certificate
+and listens on `https://<ip>:8443`, so that phone browsers allow the camera; accept the certificate
+warning once per device. With a proxy it listens on `http://<ip>:8080`.
+
+Unattended install (all `var_*` options are at the top of the script):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/martasskv5/home-library/main/proxmox/home-library.sh -o home-library.sh
+mode=default var_os=alpine var_https=yes bash home-library.sh
+```
+
+Inside the container (`pct enter <id>`):
+
+| | |
+|---|---|
+| Update to the newest `main` | `update` (restores the previous version if the new one does not start) |
+| Configuration | `/etc/home-library/env`, then restart the service |
+| Restart | Debian: `systemctl restart home-library`, Alpine: `rc-service home-library restart` |
+| Logs | Debian: `journalctl -u home-library`, Alpine: `/var/log/home-library.log` |
+| Database backup | `su postgres -s /bin/sh -c "pg_dump homelibrary" > backup.sql` |
+
+To use your own certificate, replace `server.crt` and `server.key` in `/etc/home-library/tls` (the key
+must be readable by the group `homelibrary`). The self-signed one is renewed by `update` when it has
+less than 60 days left. In an existing Debian or Alpine container, clone the repository and run
+`HTTPS=yes bash proxmox/install.sh`.
+
+### Docker
 
 The Dockerfile builds on the host architecture and cross-compiles a static musl binary for the
 requested target with `cargo-zigbuild` + Zig.
@@ -64,8 +100,9 @@ docker run -d --name home-library \
   home-library:latest
 ```
 
-TLS is intentionally terminated by a reverse proxy in front of the container. Serve it over HTTPS
-(e.g. Caddy/Traefik/nginx) so the phone browser grants camera access.
+Serve it over HTTPS so the phone browser grants camera access: either with a reverse proxy in front of
+the container (e.g. Caddy/Traefik/nginx) or by mounting a certificate and setting `TLS_CERT` and
+`TLS_KEY`.
 
 ### Local development
 
@@ -79,8 +116,10 @@ Environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `8080` | HTTP port; binds `0.0.0.0` |
-| `DATABASE_PATH` | `/data/books.db` | SQLite database file; parent directories are created |
+| `PORT` | `8080` | Listen port; binds `0.0.0.0` |
+| `DATABASE_URL` | unset | PostgreSQL URL, e.g. `postgresql://user:password@host/db`. The connection is not encrypted: use a local socket or trusted network |
+| `DATABASE_PATH` | `/data/books.db` | SQLite database file, used when `DATABASE_URL` is unset; parent directories are created |
+| `TLS_CERT`, `TLS_KEY` | unset | PEM certificate and private key; when both are set the app serves HTTPS instead of HTTP |
 | `DATABAZEKNIH_SITE` | `https://www.databazeknih.cz` | Override for tests/local fixtures |
 | `OPENLIBRARY_SITE` | `https://openlibrary.org` | Override for tests/local fixtures |
 
@@ -175,7 +214,7 @@ curl -X POST http://localhost:8080/api/books \
 To add a second physical copy, repeat with `"confirmDuplicate": true`.
 
 `authors` and `genres` on input may be JSON arrays or comma/semicolon-separated strings; they are
-stored as JSON text in SQLite and returned as arrays.
+stored as JSON text in the database and returned as arrays.
 
 ### POST /api/barcode/decode
 
@@ -196,7 +235,9 @@ Responses:
 - `422 no_barcode` — no barcode detected, or the barcode is not an ISBN/EAN-13/UPC that normalizes to ISBN-13.
 - `500` — temp file, timeout, or decode-startup failure.
 
-## SQLite schema
+## Database schema
+
+Types are SQLite's; PostgreSQL uses `BIGINT` identity columns and `DOUBLE PRECISION`.
 
 The `books` table stores one row per physical copy:
 
@@ -211,7 +252,7 @@ The `books` table stores one row per physical copy:
 | `publisher` | `TEXT` | |
 | `published_year` | `TEXT` | |
 | `language` | `TEXT` | |
-| `pages` | `INTEGER` | |
+| `pages` | `BIGINT` | |
 | `rating` | `REAL` | `0–5` scale |
 | `genres` | `TEXT` | JSON array or `NULL` |
 | `description` | `TEXT` | Plain text |
@@ -244,13 +285,20 @@ The test suite covers:
   extraction and false-positive rejection.
 - HTTP/meta-refresh redirects, request pacing, upstream `429`/`403` handling, exact-ISBN matching
   and Open Library fallback gating.
-- SQLite CRUD, duplicate ISBN copies, text/location/unassigned filtering, sorting, pagination
+- Database CRUD, duplicate ISBN copies, text/location/unassigned filtering, sorting, pagination
   totals and slices, CSV export with BOM and escaping, ISBN validation/conversion, and all JSON
   API error/status mappings.
 - Managed location CRUD, case-insensitive duplicate rejection, unknown-location rejection,
   rename propagation, delete-unassign behavior, and migration/merging of existing free-text
   locations.
 - Embedded UI assets and bundled scanner fallback presence.
+
+The database tests use in-memory SQLite. To run them against PostgreSQL instead (each test creates its
+own `test_*` schema, so use a throwaway database):
+
+```bash
+TEST_DATABASE_URL=postgresql://user:password@localhost/scratch cargo test --locked db::
+```
 
 ### Manual verification
 
