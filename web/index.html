@@ -9,6 +9,7 @@
         <link rel="stylesheet" href="/assets/styles.css" />
         <script defer src="/assets/html5-qrcode.min.js"></script>
         <script defer src="/assets/i18n.js"></script>
+        <script defer src="/assets/bulk.js"></script>
         <script defer src="/assets/app.js"></script>
     </head>
     <body>
@@ -46,6 +47,12 @@
                             </svg>
                         </summary>
                         <div class="menu-panel">
+                            <button type="button" id="bulkMenuBtn" class="menu-item">
+                                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path d="M4 6v12M8 6v12M12 6v12M17 6v12M20 6v12" />
+                                </svg>
+                                <span data-i18n="bulk.heading">Add several books</span>
+                            </button>
                             <button type="button" id="importBtn" class="menu-item">
                                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
                                     <path d="M12 15V4m-4 4 4-4 4 4M4 15v4h16v-4" />
@@ -193,6 +200,10 @@
                         <button id="lookupBtn" class="btn btn-secondary" type="submit" data-i18n="add.lookUp">Look up</button>
                     </form>
                 </div>
+
+                <button id="openBulkBtn" type="button" class="link-button" data-i18n="bulk.open">
+                    Adding several books at once?
+                </button>
 
                 <div id="scannerPanel" class="scanner-panel" hidden>
                     <div id="scannerViewport" class="scanner-viewport">
@@ -363,6 +374,59 @@
                 </form>
                 <div id="locationsStatus" class="status" role="status" aria-live="polite" hidden></div>
                 <div id="locationsManagerList" class="location-manage-list"></div>
+            </div>
+        </dialog>
+
+        <dialog id="bulkDialog" class="modal-dialog modal-wide" aria-labelledby="bulkHeading">
+            <div class="modal-inner">
+                <div class="modal-header">
+                    <h2 id="bulkHeading" data-i18n="bulk.heading">Add several books</h2>
+                    <button id="closeBulkBtn" type="button" class="btn btn-small btn-secondary" data-i18n="common.close">
+                        Close
+                    </button>
+                </div>
+                <div class="location-select-row">
+                    <label class="field">
+                        <span data-i18n="bulk.location">Location for all books</span>
+                        <select id="bulkLocation" autocomplete="off"></select>
+                    </label>
+                    <button
+                        type="button"
+                        class="btn btn-small btn-secondary"
+                        data-manage-locations
+                        data-i18n="locations.manageShort">
+                        Manage
+                    </button>
+                </div>
+                <form id="bulkForm" class="bulk-form" autocomplete="off">
+                    <label class="field">
+                        <span data-i18n="bulk.input">Scan, type or paste ISBNs</span>
+                        <textarea
+                            id="bulkInput"
+                            rows="2"
+                            autocapitalize="characters"
+                            autocomplete="off"
+                            spellcheck="false"></textarea>
+                    </label>
+                    <div class="bulk-form-actions">
+                        <button type="submit" class="btn btn-small btn-secondary" data-i18n="bulk.add">Add to list</button>
+                        <label class="btn btn-small btn-secondary file-button">
+                            <span data-i18n="bulk.takePhoto">Take a photo</span>
+                            <input id="bulkCameraInput" class="sr-only" type="file" accept="image/*" capture="environment" />
+                        </label>
+                        <label class="btn btn-small btn-secondary file-button">
+                            <span data-i18n="bulk.uploadPhotos">Upload photos</span>
+                            <input id="bulkPhotosInput" class="sr-only" type="file" accept="image/*" multiple />
+                        </label>
+                    </div>
+                </form>
+                <div id="bulkStatus" class="status bulk-status" role="status" aria-live="polite" hidden></div>
+                <ul id="bulkList" class="bulk-list"></ul>
+                <div class="bulk-footer">
+                    <button id="bulkSaveBtn" type="button" class="btn btn-primary"></button>
+                    <button id="bulkClearBtn" type="button" class="btn btn-secondary" data-i18n="bulk.clear">Clear list</button>
+                    <span id="bulkPending" class="hint"></span>
+                </div>
             </div>
         </dialog>
 

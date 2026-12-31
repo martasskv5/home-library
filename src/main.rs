@@ -141,6 +141,7 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L, covers: Covers) -> Router {
         .route("/books/{id}", get(web::index))
         .route("/assets/styles.css", get(web::styles))
         .route("/assets/i18n.js", get(web::i18n_js))
+        .route("/assets/bulk.js", get(web::bulk_js))
         .route("/assets/app.js", get(web::app_js))
         .route("/assets/html5-qrcode.min.js", get(web::html5_qrcode))
         .route("/healthz", get(healthz))
@@ -935,9 +936,19 @@ fn clean_optional(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// Every distinct ISBN in zbarimg's output. Other barcodes, such as price add-ons, are ignored.
+fn decoded_isbns(output: &str) -> Vec<String> {
+    clean_list(
+        output
+            .lines()
+            .filter_map(|line| normalize_decoded_barcode(line).ok())
+            .collect(),
+    )
+}
+
 /// Parse a barcode decoded by zbarimg into a canonical ISBN-13 when possible.
 ///
-/// zbarimg returns one line per barcode. We accept EAN-13 (ISBN-13), ISBN-10-like
+/// `raw` is one line of its output, which is one barcode. We accept EAN-13 (ISBN-13), ISBN-10-like
 /// digits that zbarimg may emit, UPC-A, and generic digit strings that pass the
 /// ISBN checksum validation.
 fn normalize_decoded_barcode(raw: &str) -> Result<String, IsbnError> {
@@ -1108,19 +1119,17 @@ async fn api_decode_barcode<L: IsbnLookup>(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let isbn = match normalize_decoded_barcode(&stdout) {
-        Ok(isbn13) => isbn13,
-        Err(_) => {
-            eprintln!("[home-library] zbarimg returned non-ISBN barcode: {stdout}");
-            return api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "no_barcode",
-                "No ISBN barcode detected in the photo. Try closer/flatter lighting or enter the ISBN manually.",
-            );
-        }
+    let isbns = decoded_isbns(&stdout);
+    let Some(first) = isbns.first() else {
+        eprintln!("[home-library] zbarimg returned non-ISBN barcode: {stdout}");
+        return api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_barcode",
+            "No ISBN barcode detected in the photo. Try closer/flatter lighting or enter the ISBN manually.",
+        );
     };
 
-    Json(json!({ "isbn": isbn, "format": "EAN-13" })).into_response()
+    Json(json!({ "isbn": first, "isbns": isbns, "format": "EAN-13" })).into_response()
 }
 
 fn clean_required(value: Option<String>, message: &str) -> Result<String, String> {
@@ -2077,6 +2086,13 @@ mod tests {
         let (status, _, body) = multipart_request_other_field(app.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json_body(&body)["code"], "missing_file");
+    }
+
+    #[test]
+    fn photos_can_contain_several_barcodes() {
+        let output = "9788055189376\n51299\n9780306406157\n9788055189376\n";
+        assert_eq!(decoded_isbns(output), ["9788055189376", "9780306406157"]);
+        assert!(decoded_isbns("51299\n").is_empty());
     }
 
     #[test]

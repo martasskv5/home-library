@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const I18N_JS: &str = include_str!("../web/i18n.js");
+const BULK_JS: &str = include_str!("../web/bulk.js");
 const APP_JS: &str = include_str!("../web/app.js");
 const HTML5_QRCODE_JS: &str = include_str!("../web/html5-qrcode.min.js");
 
@@ -21,6 +22,10 @@ pub async fn styles() -> Response {
 
 pub async fn i18n_js() -> Response {
     asset(I18N_JS, "application/javascript; charset=utf-8", NO_CACHE)
+}
+
+pub async fn bulk_js() -> Response {
+    asset(BULK_JS, "application/javascript; charset=utf-8", NO_CACHE)
 }
 
 pub async fn app_js() -> Response {
@@ -72,11 +77,12 @@ mod tests {
         let in_html = Regex::new(r#"data-i18n[\w-]*="([\w.]+)""#).unwrap();
         let in_js = Regex::new(r#"\bt\(\s*"([\w.]+)""#).unwrap();
         let plural_in_js = Regex::new(r#"\btn\(\s*"([\w.]+)""#).unwrap();
+        let scripts = [APP_JS, BULK_JS];
         let html = in_html.captures_iter(INDEX_HTML);
-        for found in html.chain(in_js.captures_iter(APP_JS)) {
+        for found in html.chain(scripts.iter().flat_map(|js| in_js.captures_iter(js))) {
             assert!(defined.contains_key(&found[1]), "missing {}", &found[1]);
         }
-        for found in plural_in_js.captures_iter(APP_JS) {
+        for found in scripts.iter().flat_map(|js| plural_in_js.captures_iter(js)) {
             for form in ["one", "few", "other"] {
                 let key = format!("{}.{form}", &found[1]);
                 assert!(defined.contains_key(key.as_str()), "missing {key}");

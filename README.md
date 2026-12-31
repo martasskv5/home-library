@@ -17,6 +17,11 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
     the app behind an HTTPS reverse proxy or let it serve HTTPS itself (`TLS_CERT`/`TLS_KEY`).
 - **Manual ISBN entry** beside the scan button. USB/Bluetooth barcode scanners that type digits and
   send `Enter` work directly in the ISBN box.
+- **Adding several books at once** into one location (header menu, or the link in *Add book*). Scan
+  with a handheld scanner, type, paste, or choose several photos, each with one or more barcodes.
+  Scanners that send no `Enter` work too: ISBNs run together are split by their check digits. Books
+  are looked up while you scan on. Scanning an ISBN again does not add a copy; set the number of
+  copies in the list instead. Books already owned start at 0 copies, and books not found need a title.
 - **Metadata lookup** from [databazeknih.cz](https://www.databazeknih.cz) with the existing scraper:
   clean browser headers (only the single `state=Czech%20Republic` cookie), `maxConcurrency: 1`,
   `>= 1500 ms` spacing between outbound requests, HTTP and `<meta http-equiv="refresh">` redirect
@@ -262,7 +267,8 @@ Request body: `multipart/form-data` field named `file`, image max 25 MB.
 
 Responses:
 
-- `200 { "isbn": "9788055189376", "format": "EAN-13" }` — barcode decoded and normalized to ISBN-13.
+- `200 { "isbn": "9788055189376", "isbns": ["9788055189376"], "format": "EAN-13" }` — barcodes decoded and
+  normalized to ISBN-13. `isbns` lists all of them, `isbn` is the first.
 - `400 missing_file` — no `file` field in the multipart upload.
 - `413 file_too_large` — file exceeds 25 MB.
 - `422 no_barcode` — no barcode detected, or the barcode is not an ISBN/EAN-13/UPC that normalizes to ISBN-13.

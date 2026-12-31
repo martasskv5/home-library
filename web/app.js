@@ -223,6 +223,7 @@ async function loadBooks() {
 
         showLibraryStatus("");
         renderLocationControls();
+        renderBulkLocations();
         renderFilterPills();
         renderFacetPills();
         renderBooks(filteredBooks);
@@ -705,12 +706,20 @@ function showManualForm(rawIsbn) {
 }
 
 async function handleLookup(rawIsbn) {
-    const isbn = String(rawIsbn || "").trim();
+    let isbn = String(rawIsbn || "").trim();
     if (!isbn) {
         showStatus(t("add.enterIsbn"), "error");
         $("isbnInput").focus();
         return;
     }
+    const { isbns } = parseIsbns(isbn);
+    if (new Set(isbns).size > 1) {
+        await closeAddDialog();
+        openBulkDialog();
+        addBulkIsbns(isbns);
+        return;
+    }
+    if (isbns.length) isbn = isbns[0]; // a scanner may have sent the same one several times
     await stopScanner();
     const token = ++state.lookupToken;
     state.preview = null;
@@ -739,27 +748,31 @@ async function handleLookup(rawIsbn) {
     }
 }
 
-async function savePreview() {
-    const book = state.preview;
-    if (!book) return;
-    const payload = {
+/** What to save of a looked-up book. */
+function bookPayload(book, location) {
+    return {
         isbn13: book.isbn13,
         title: book.title,
         subtitle: book.subtitle || null,
-        authors: Array.isArray(book.authors) ? book.authors : [book.authors],
+        authors: book.authors || [],
         publisher: book.publisher || null,
         publishedYear: book.publishedYear || null,
         language: book.language || null,
         pages: book.pages || null,
         rating: book.rating || null,
-        genres: Array.isArray(book.genres) ? book.genres : [],
+        genres: book.genres || [],
         description: book.description || null,
         coverUrl: book.coverUrl || null,
         sourceId: book.sourceId || null,
         sourceUrl: book.sourceUrl || null,
-        location: $("locationSelect").value || null,
-        confirmDuplicate: false,
+        location,
     };
+}
+
+async function savePreview() {
+    const book = state.preview;
+    if (!book) return;
+    const payload = { ...bookPayload(book, $("locationSelect").value || null), confirmDuplicate: false };
     await submitBook(payload);
 }
 
@@ -1071,24 +1084,25 @@ async function stopScanner() {
     }
 }
 
+async function decodeBarcodePhoto(file) {
+    const formData = new FormData();
+    formData.append("file", file);
+    const response = await fetch("/api/barcode/decode", { method: "POST", body: formData });
+    return { response, data: await readJson(response) };
+}
+
 async function handleBarcodeFile(file) {
     if (!file) return;
     await stopScanner();
     showStatus(t("add.processingBarcode"), "info");
-    const formData = new FormData();
-    formData.append("file", file);
     try {
-        const response = await fetch("/api/barcode/decode", {
-            method: "POST",
-            body: formData,
-        });
-        const data = await readJson(response);
+        const { response, data } = await decodeBarcodePhoto(file);
         if (!response.ok) {
             showStatus(apiError(response, data, "add.decodeFailed"), "error");
             $("isbnInput").focus();
             return;
         }
-        await handleScannedIsbn(data.isbn);
+        await handleScannedIsbn(data.isbns.join(" "));
     } catch (_) {
         showStatus(t("common.unreachable"), "error");
         $("isbnInput").focus();
@@ -1539,6 +1553,7 @@ function init() {
     translatePage();
     showRoute();
     initFacets();
+    initBulk();
     loadBooks();
 }
 
