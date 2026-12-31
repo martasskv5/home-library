@@ -1,6 +1,7 @@
 "use strict";
 
 const UNASSIGNED_FILTER = "__unassigned__";
+const COVER_PLACEHOLDER = '<div class="book-cover cover-placeholder" aria-hidden="true">📖</div>';
 
 const state = {
     locations: [],
@@ -10,6 +11,9 @@ const state = {
     pageSize: 24,
     sort: "newest",
     requestToken: 0,
+    bookId: null, // book shown on the detail page; null in the library
+    bookToken: 0,
+    libraryScroll: 0,
     selectedLocation: "",
     facetAuthor: "",
     facetGenre: "",
@@ -191,12 +195,12 @@ async function loadBooks() {
         const [data, locationsData] = await Promise.all([readJson(booksResponse), readJson(locationsResponse)]);
         if (requestToken !== state.requestToken) return;
         if (!booksResponse.ok) {
-            showLibraryStatus(data.error || `Could not load the library (HTTP ${booksResponse.status}).`, "error");
+            showLibraryStatus(apiError(booksResponse, data, "library.loadFailed"), "error");
             return;
         }
         if (!locationsResponse.ok) {
             showLibraryStatus(
-                locationsData.error || `Could not load the locations (HTTP ${locationsResponse.status}).`,
+                apiError(locationsResponse, locationsData, "library.locationsLoadFailed"),
                 "error",
             );
             return;
@@ -235,11 +239,11 @@ async function loadBooks() {
             state.facetGenre ||
             state.facetYearMin ||
             state.facetYearMax
-                ? "No books match your search or filter."
-                : "Your library is empty. Scan a barcode or type an ISBN above to add your first book.";
+                ? t("library.noMatch")
+                : t("library.empty");
     } catch (_) {
         if (requestToken !== state.requestToken) return;
-        showLibraryStatus("Could not load the library. Check your connection and try again.", "error");
+        showLibraryStatus(t("library.unreachable"), "error");
     }
 }
 
@@ -247,8 +251,8 @@ function renderFilterPills() {
     const container = $("filterPills");
     if (!container) return;
     const items = [
-        { value: "", label: "All" },
-        { value: UNASSIGNED_FILTER, label: "Unassigned" },
+        { value: "", label: t("library.all") },
+        { value: UNASSIGNED_FILTER, label: t("locations.unassigned") },
         ...state.locations.map((loc) => ({ value: loc.name, label: loc.name })),
     ];
     container.innerHTML = items
@@ -397,7 +401,7 @@ function renderLocationControls() {
     if (!select) return;
     const current = select.value;
     select.innerHTML = [
-        '<option value="">Unassigned</option>',
+        `<option value="">${escapeHtml(t("locations.unassigned"))}</option>`,
         ...state.locations.map((loc) => `<option value="${escapeHtml(loc.name)}">${escapeHtml(loc.name)}</option>`),
     ].join("");
     select.value = state.locations.some((loc) => loc.name === current) ? current : "";
@@ -441,6 +445,32 @@ function showLocationPills() {
 /* -----------------------------------------------------------------
    BOOK RENDERING
    ----------------------------------------------------------------- */
+function coverHtml(book) {
+    // The server answers with its saved copy, or redirects to the original until it has one.
+    return book.coverUrl
+        ? `<img class="book-cover" src="/api/books/${book.id}/cover" alt="" loading="lazy">`
+        : COVER_PLACEHOLDER;
+}
+
+function replaceBrokenCover(event) {
+    if (event.target.matches("img.book-cover")) event.target.outerHTML = COVER_PLACEHOLDER;
+}
+
+function locationOptionsHtml(current) {
+    const selected = (current || "").toLowerCase();
+    const options = state.locations.map((loc) => ({ value: loc.name, label: loc.name }));
+    if (selected && !options.some((option) => option.value.toLowerCase() === selected)) {
+        options.push({ value: current, label: t("book.notInList", { name: current }) });
+    }
+    options.unshift({ value: "", label: t("locations.unassigned") });
+    return options
+        .map(
+            ({ value, label }) =>
+                `<option value="${escapeHtml(value)}"${value.toLowerCase() === selected ? " selected" : ""}>${escapeHtml(label)}</option>`,
+        )
+        .join("");
+}
+
 function renderBooks(books) {
     const list = $("bookList");
     if (!books.length) {
@@ -452,48 +482,141 @@ function renderBooks(books) {
             const authors = Array.isArray(book.authors) ? book.authors.join(", ") : String(book.authors || "");
             const meta = [book.publishedYear, book.publisher].filter(Boolean).join(" · ");
             const metaLine = [meta, `ISBN ${book.isbn13}`].filter(Boolean).join(" · ");
-            const coverUrl = safeHttpUrl(book.coverUrl);
-            const cover = coverUrl
-                ? `<img class="book-cover" src="${escapeHtml(coverUrl)}" alt="" loading="lazy">`
-                : '<div class="book-cover cover-placeholder" aria-hidden="true">📖</div>';
-            const currentLocation = book.location || "";
-            const locationExists =
-                currentLocation &&
-                state.locations.some((loc) => loc.name.toLowerCase() === currentLocation.toLowerCase());
-            const locationOptions = [
-                `<option value=""${currentLocation ? "" : " selected"}>Unassigned</option>`,
-                ...state.locations.map(
-                    (loc) =>
-                        `<option value="${escapeHtml(loc.name)}"${
-                            currentLocation && loc.name.toLowerCase() === currentLocation.toLowerCase()
-                                ? " selected"
-                                : ""
-                        }>${escapeHtml(loc.name)}</option>`,
-                ),
-            ];
-            if (currentLocation && !locationExists) {
-                locationOptions.push(
-                    `<option value="${escapeHtml(currentLocation)}" selected>${escapeHtml(currentLocation)} (not in list)</option>`,
-                );
-            }
             return `<article class="book-item" data-book-id="${book.id}">
-        ${cover}
+        <a class="book-cover-link" href="/books/${book.id}" data-book-link="${book.id}" tabindex="-1" aria-hidden="true">${coverHtml(book)}</a>
         <div class="book-main">
-          <h3 class="book-title">${escapeHtml(book.title)}</h3>
+          <h3 class="book-title"><a href="/books/${book.id}" data-book-link="${book.id}">${escapeHtml(book.title)}</a></h3>
           ${book.subtitle ? `<p class="book-subtitle">${escapeHtml(book.subtitle)}</p>` : ""}
-          <p class="book-authors">${escapeHtml(authors || "Unknown author")}</p>
+          <p class="book-authors">${escapeHtml(authors || t("book.unknownAuthor"))}</p>
           <p class="book-meta">${escapeHtml(metaLine)}</p>
           <div class="book-location-row">
-            <label class="sr-only" for="book-location-${book.id}">Location for ${escapeHtml(book.title)}</label>
+            <label class="sr-only" for="book-location-${book.id}">${escapeHtml(t("book.locationFor", { title: book.title }))}</label>
             <select id="book-location-${book.id}" class="book-location-select" data-location-input="${book.id}">
-              ${locationOptions.join("")}
+              ${locationOptionsHtml(book.location)}
             </select>
-            <button type="button" class="btn btn-small btn-danger" data-delete="${book.id}" aria-label="Delete ${escapeHtml(book.title)}">Delete</button>
+            <button type="button" class="btn btn-small btn-danger" data-delete="${book.id}" aria-label="${escapeHtml(t("book.deleteNamed", { title: book.title }))}">${escapeHtml(t("book.delete"))}</button>
           </div>
         </div>
       </article>`;
         })
         .join("");
+}
+
+/* -----------------------------------------------------------------
+   BOOK DETAIL PAGE
+   ----------------------------------------------------------------- */
+function navigate(path) {
+    if (path === window.location.pathname) {
+        window.scrollTo(0, 0);
+        return;
+    }
+    if (state.bookId === null) state.libraryScroll = window.scrollY;
+    window.history.pushState(null, "", path);
+    showRoute();
+}
+
+/** Show the page the address points to: /books/{id}, or the library for anything else. */
+function showRoute() {
+    const match = window.location.pathname.match(/^\/books\/(\d+)$/);
+    const wasOnBook = state.bookId !== null;
+    state.bookId = match ? Number(match[1]) : null;
+    $("bookPage").hidden = !match;
+    $("libraryPage").hidden = Boolean(match);
+    $("librarySidebar").hidden = Boolean(match);
+    if (match) {
+        $("bookDetail").innerHTML = "";
+        showBookStatus(t("book.loading"), "info");
+        window.scrollTo(0, 0);
+        loadBookDetail();
+    } else {
+        state.bookToken += 1;
+        document.title = t("app.title");
+        if (wasOnBook) window.scrollTo(0, state.libraryScroll);
+    }
+}
+
+function showBookStatus(message, kind) {
+    const el = $("bookStatus");
+    el.hidden = !message;
+    el.textContent = message;
+    el.className = `status status-${kind || "info"}`;
+}
+
+/** Report a problem on whichever page is open. */
+function showPageError(message) {
+    if (state.bookId === null) showLibraryStatus(message, "error");
+    else showBookStatus(message, "error");
+}
+
+async function loadBookDetail() {
+    const token = ++state.bookToken;
+    try {
+        const [response, locationsResponse] = await Promise.all([
+            fetch(`/api/books/${state.bookId}`),
+            fetch("/api/locations"),
+        ]);
+        const [book, locationsData] = await Promise.all([readJson(response), readJson(locationsResponse)]);
+        if (token !== state.bookToken) return;
+        if (!response.ok) {
+            $("bookDetail").innerHTML = "";
+            document.title = t("app.title");
+            showBookStatus(apiError(response, book, "book.loadFailed"), "error");
+            return;
+        }
+        if (Array.isArray(locationsData.locations)) state.locations = locationsData.locations;
+        showBookStatus("");
+        renderBookDetail(book);
+    } catch (_) {
+        if (token !== state.bookToken) return;
+        showBookStatus(t("common.unreachable"), "error");
+    }
+}
+
+function renderBookDetail(book) {
+    document.title = `${book.title} – ${t("app.title")}`;
+    const added = new Date(book.createdAt);
+    const facts = [
+        [t("book.publisher"), book.publisher],
+        [t("book.published"), book.publishedYear],
+        [t("book.pages"), book.pages],
+        [t("book.language"), book.language && languageName(book.language)],
+        [t("book.rating"), book.rating === null ? null : `${book.rating.toLocaleString(language)} / 5`],
+        ["ISBN", book.isbn13],
+        [t("book.added"), Number.isNaN(added.getTime()) ? null : added.toLocaleDateString(language)],
+    ].filter(([, value]) => value);
+    const sourceUrl = safeHttpUrl(book.sourceUrl);
+
+    $("bookDetail").innerHTML = `<article class="book-detail">
+        <div class="book-detail-cover">${coverHtml(book)}</div>
+        <div class="book-detail-main">
+          <h2 class="book-detail-title">${escapeHtml(book.title)}</h2>
+          ${book.subtitle ? `<p class="subtitle">${escapeHtml(book.subtitle)}</p>` : ""}
+          <p class="authors">${escapeHtml(book.authors.join(", ") || t("book.unknownAuthor"))}</p>
+          <dl class="meta-grid">
+            ${facts.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}
+          </dl>
+          ${
+              book.genres.length
+                  ? `<h3>${escapeHtml(t("book.genres"))}</h3>
+          <ul class="genre-list">${book.genres.map((genre) => `<li>${escapeHtml(genre)}</li>`).join("")}</ul>`
+                  : ""
+          }
+          <h3>${escapeHtml(t("book.description"))}</h3>
+          <p class="book-detail-description">${escapeHtml(book.description || t("book.noDescription"))}</p>
+          ${sourceUrl ? `<p class="source-line"><a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("book.viewSource"))}</a></p>` : ""}
+          <div class="book-detail-actions">
+            <label class="field"><span>${escapeHtml(t("locations.location"))}</span>
+              <select data-location-input="${book.id}">${locationOptionsHtml(book.location)}</select>
+            </label>
+            <button type="button" class="btn btn-danger" data-delete="${book.id}">${escapeHtml(t("book.delete"))}</button>
+          </div>
+        </div>
+      </article>`;
+}
+
+/** Reload everything on screen after a change. */
+async function refresh() {
+    await Promise.all([loadBooks(), state.bookId === null ? null : loadBookDetail()]);
 }
 
 /* -----------------------------------------------------------------
@@ -533,36 +656,36 @@ function populatePreview(book) {
     $("previewYear").textContent = book.publishedYear || "—";
     $("previewRating").textContent = book.rating !== undefined && book.rating !== null ? book.rating : "—";
     $("previewPages").textContent = book.pages !== undefined && book.pages !== null ? book.pages : "—";
-    $("previewLanguage").textContent = book.language || "—";
+    $("previewLanguage").textContent = book.language ? languageName(book.language) : "—";
     $("previewIsbn").textContent = book.isbn13 || "—";
 
     const ownedCount = Number(book.alreadyOwnedCount || 0);
     const ownedEl = $("previewOwned");
     if (ownedCount > 0) {
-        ownedEl.textContent = `You already own ${ownedCount} copy${ownedCount === 1 ? "" : "s"} of this ISBN.`;
+        ownedEl.textContent = tn("add.owned", ownedCount);
         ownedEl.hidden = false;
     } else {
         ownedEl.hidden = true;
         ownedEl.textContent = "";
     }
 
-    $("previewDescription").textContent = book.description || "No description available.";
+    $("previewDescription").textContent = book.description || t("book.noDescription");
 
     const sourceEl = $("previewSource");
     sourceEl.textContent = "";
     const sourceName = book.source === "openlibrary" ? "Open Library" : "Databáze knih";
-    sourceEl.append(`Metadata from ${sourceName}`);
+    sourceEl.append(t("book.metadataFrom", { source: sourceName }));
     const sourceUrl = safeHttpUrl(book.sourceUrl);
     if (sourceUrl) {
         const link = document.createElement("a");
         link.href = sourceUrl;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = "view source";
+        link.textContent = t("book.viewSource");
         sourceEl.append(" · ", link);
     }
 
-    $("saveBtn").textContent = "Save to library";
+    $("saveBtn").textContent = t("add.save");
     $("locationSelect").value = "";
     markQuickLocation();
 }
@@ -575,7 +698,7 @@ function showManualForm(rawIsbn) {
     $("previewContent").hidden = true;
     $("manualForm").hidden = false;
     $("addCard").hidden = false;
-    $("saveBtn").textContent = "Save manually";
+    $("saveBtn").textContent = t("add.saveManually");
     $("locationSelect").value = "";
     markQuickLocation();
     window.setTimeout(() => $("manualTitle").focus(), 50);
@@ -584,7 +707,7 @@ function showManualForm(rawIsbn) {
 async function handleLookup(rawIsbn) {
     const isbn = String(rawIsbn || "").trim();
     if (!isbn) {
-        showStatus("Enter or scan an ISBN first.", "error");
+        showStatus(t("add.enterIsbn"), "error");
         $("isbnInput").focus();
         return;
     }
@@ -595,7 +718,7 @@ async function handleLookup(rawIsbn) {
     $("addCard").hidden = true;
     $("previewContent").hidden = true;
     $("manualForm").hidden = true;
-    showStatus(`Looking up ISBN ${isbn}…`, "info");
+    showStatus(t("add.lookingUp", { isbn }), "info");
     try {
         const response = await fetch(`/api/lookup?isbn=${encodeURIComponent(isbn)}`);
         const data = await readJson(response);
@@ -604,7 +727,7 @@ async function handleLookup(rawIsbn) {
             if (response.status === 404) {
                 showManualForm(isbn);
             } else {
-                showStatus(data.error || `Lookup failed (HTTP ${response.status}).`, "error");
+                showStatus(apiError(response, data, "add.lookupFailed"), "error");
             }
             return;
         }
@@ -612,7 +735,7 @@ async function handleLookup(rawIsbn) {
         populatePreview(data);
     } catch (_) {
         if (token !== state.lookupToken) return;
-        showStatus("Could not reach the metadata service.", "error");
+        showStatus(t("add.metadataUnreachable"), "error");
     }
 }
 
@@ -648,7 +771,7 @@ async function saveManual() {
               .toUpperCase()
         : null;
     if (!isbn13) {
-        showStatus("Enter a valid ISBN first.", "error");
+        showStatus(t("add.enterValidIsbn"), "error");
         return;
     }
     const payload = {
@@ -695,31 +818,22 @@ async function submitBook(payload) {
                 const alreadyOwned = Number(data.alreadyOwnedCount || 0);
                 if (
                     !payload.confirmDuplicate &&
-                    window.confirm(
-                        `You already own ${alreadyOwned} copy${alreadyOwned === 1 ? "" : "s"} of this ISBN. Save anyway?`,
-                    )
+                    window.confirm(tn("add.confirmDuplicate", alreadyOwned))
                 ) {
                     payload.confirmDuplicate = true;
                     return submitBook(payload);
                 }
                 return;
             }
-            if (response.status === 400 && data.code === "invalid_location") {
-                showStatus(
-                    "Location not found in the managed list. Choose from the dropdown or add it in Manage locations.",
-                    "error",
-                );
-                return;
-            }
-            showStatus(data.error || `Could not save (HTTP ${response.status}).`, "error");
+            showStatus(apiError(response, data, "add.saveFailed"), "error");
             return;
         }
-        showToast(`Saved "${data.title}"${data.location ? ` in ${data.location}` : ""}.`, "success");
+        showToast(t(data.location ? "add.savedIn" : "add.saved", data), "success");
         await closeAddDialog();
         state.page = 1;
-        await loadBooks();
+        await refresh();
     } catch (_) {
-        showStatus("Could not reach the server.", "error");
+        showStatus(t("common.unreachable"), "error");
     }
 }
 
@@ -732,17 +846,13 @@ async function updateBookLocation(id, location) {
         });
         const data = await readJson(response);
         if (!response.ok) {
-            if (response.status === 400 && data.code === "invalid_location") {
-                showLibraryStatus("Location not found in the managed list.", "error");
-            } else {
-                showLibraryStatus(data.error || `Could not update location (HTTP ${response.status}).`, "error");
-            }
+            showPageError(apiError(response, data, "book.moveFailed"));
             return;
         }
-        showToast(`Moved to ${data.location || "Unassigned"}.`, "success");
-        await loadBooks();
+        showToast(data.location ? t("book.moved", data) : t("book.unassigned"), "success");
+        await refresh();
     } catch (_) {
-        showLibraryStatus("Could not reach the server.", "error");
+        showPageError(t("common.unreachable"));
     }
 }
 
@@ -751,12 +861,18 @@ async function deleteBook(id) {
         const response = await fetch(`/api/books/${id}`, { method: "DELETE" });
         if (!response.ok) {
             const data = await readJson(response);
-            showLibraryStatus(data.error || `Could not delete (HTTP ${response.status}).`, "error");
+            showPageError(apiError(response, data, "book.deleteFailed"));
             return;
         }
-        await loadBooks();
+        showToast(t("book.deleted"), "success");
+        if (state.bookId === id) {
+            // Replace, so that going back does not lead to the deleted book.
+            window.history.replaceState(null, "", "/");
+            showRoute();
+        }
+        await refresh();
     } catch (_) {
-        showLibraryStatus("Could not reach the server.", "error");
+        showPageError(t("common.unreachable"));
     }
 }
 
@@ -843,7 +959,7 @@ async function startHtml5Scanner(token) {
 
     if (typeof Html5Qrcode === "undefined") {
         await stopScanner();
-        showStatus("Barcode scanner library did not load. Enter the ISBN manually.", "error");
+        showStatus(t("add.scannerMissing"), "error");
         return;
     }
 
@@ -879,11 +995,8 @@ async function startHtml5Scanner(token) {
         );
     } catch (err) {
         await stopScanner();
-        const detail = err && err.message ? ` (${err.message})` : "";
-        showStatus(
-            `Could not start the camera scanner${detail}. Check permissions or enter the ISBN manually.`,
-            "error",
-        );
+        console.error(err);
+        showStatus(t("add.cameraFailed"), "error");
     }
 }
 
@@ -961,7 +1074,7 @@ async function stopScanner() {
 async function handleBarcodeFile(file) {
     if (!file) return;
     await stopScanner();
-    showLibraryStatus("Processing barcode…", "info");
+    showStatus(t("add.processingBarcode"), "info");
     const formData = new FormData();
     formData.append("file", file);
     try {
@@ -970,11 +1083,14 @@ async function handleBarcodeFile(file) {
             body: formData,
         });
         const data = await readJson(response);
-        if (!response.ok) throw new Error(data.error || "Decoding failed");
-        showLibraryStatus("");
+        if (!response.ok) {
+            showStatus(apiError(response, data, "add.decodeFailed"), "error");
+            $("isbnInput").focus();
+            return;
+        }
         await handleScannedIsbn(data.isbn);
-    } catch (err) {
-        showLibraryStatus(err.message, "error");
+    } catch (_) {
+        showStatus(t("common.unreachable"), "error");
         $("isbnInput").focus();
     }
 }
@@ -998,19 +1114,18 @@ function showLocationsStatus(message, kind) {
 function renderLocationsManager() {
     const list = $("locationsManagerList");
     if (!state.locations.length) {
-        list.innerHTML =
-            '<p class="location-manage-empty">No locations yet. Add one above, then choose it when saving a book.</p>';
+        list.innerHTML = `<p class="location-manage-empty">${escapeHtml(t("locations.none"))}</p>`;
         return;
     }
     list.innerHTML = state.locations
         .map(
             (loc) => `<div class="location-manage-row" data-location-row="${loc.id}">
-        <label class="sr-only" for="manage-location-${loc.id}">Location name for ${escapeHtml(loc.name)}</label>
+        <label class="sr-only" for="manage-location-${loc.id}">${escapeHtml(t("locations.nameFor", loc))}</label>
         <input id="manage-location-${loc.id}" class="location-name-input" data-location-name="${loc.id}" value="${escapeHtml(loc.name)}" maxlength="80" autocomplete="off">
-        <span class="location-count">${loc.bookCount} ${loc.bookCount === 1 ? "book" : "books"}</span>
+        <span class="location-count">${escapeHtml(tn("locations.books", loc.bookCount))}</span>
         <div class="location-manage-actions">
-          <button type="button" class="btn btn-small btn-secondary" data-rename-location="${loc.id}">Rename</button>
-          <button type="button" class="btn btn-small btn-danger" data-delete-location="${loc.id}">Delete</button>
+          <button type="button" class="btn btn-small btn-secondary" data-rename-location="${loc.id}">${escapeHtml(t("locations.rename"))}</button>
+          <button type="button" class="btn btn-small btn-danger" data-delete-location="${loc.id}">${escapeHtml(t("book.delete"))}</button>
         </div>
       </div>`,
         )
@@ -1043,7 +1158,7 @@ async function addLocation(rawName) {
     if (state.locationsBusy) return;
     const name = String(rawName || "").trim();
     if (!name) {
-        showLocationsStatus("Enter a location name.", "error");
+        showLocationsStatus(t("locations.enterName"), "error");
         $("newLocationInput").focus();
         return;
     }
@@ -1057,17 +1172,17 @@ async function addLocation(rawName) {
         });
         const data = await readJson(response);
         if (!response.ok) {
-            showLocationsStatus(data.error || `Could not add the location (HTTP ${response.status}).`, "error");
+            showLocationsStatus(apiError(response, data, "locations.addFailed"), "error");
             return;
         }
         showLocationsStatus("");
         $("newLocationInput").value = "";
-        await loadBooks();
+        await refresh();
         renderLocationsManager();
-        showToast(`Location "${data.name}" added.`, "success");
+        showToast(t("locations.added", data), "success");
         $("newLocationInput").focus();
     } catch (_) {
-        showLocationsStatus("Could not reach the server to add the location.", "error");
+        showLocationsStatus(t("common.unreachable"), "error");
     } finally {
         state.locationsBusy = false;
         $("addLocationBtn").disabled = false;
@@ -1080,7 +1195,7 @@ async function renameLocation(id, rawName) {
     if (!existing) return;
     const name = String(rawName || "").trim();
     if (!name) {
-        showLocationsStatus("Enter a location name.", "error");
+        showLocationsStatus(t("locations.enterName"), "error");
         return;
     }
     if (name === existing.name) {
@@ -1096,18 +1211,18 @@ async function renameLocation(id, rawName) {
         });
         const data = await readJson(response);
         if (!response.ok) {
-            showLocationsStatus(data.error || `Could not rename the location (HTTP ${response.status}).`, "error");
+            showLocationsStatus(apiError(response, data, "locations.renameFailed"), "error");
             return;
         }
         if (state.selectedLocation && state.selectedLocation.toLowerCase() === existing.name.toLowerCase()) {
             state.selectedLocation = data.name;
         }
         showLocationsStatus("");
-        await loadBooks();
+        await refresh();
         renderLocationsManager();
-        showToast(`Location renamed to "${data.name}".`, "success");
+        showToast(t("locations.renamed", data), "success");
     } catch (_) {
-        showLocationsStatus("Could not reach the server to rename the location.", "error");
+        showLocationsStatus(t("common.unreachable"), "error");
     } finally {
         state.locationsBusy = false;
     }
@@ -1120,29 +1235,80 @@ async function deleteLocation(id) {
     const count = Number(existing.bookCount || 0);
     const message =
         count > 0
-            ? `Delete location "${existing.name}"? ${count} ${count === 1 ? "book" : "books"} will become Unassigned.`
-            : `Delete location "${existing.name}"?`;
+            ? tn("locations.confirmDeleteUsed", count, existing)
+            : t("locations.confirmDelete", existing);
     if (!window.confirm(message)) return;
     state.locationsBusy = true;
     try {
         const response = await fetch(`/api/locations/${id}`, { method: "DELETE" });
         if (!response.ok && response.status !== 404) {
             const data = await readJson(response);
-            showLocationsStatus(data.error || `Could not delete the location (HTTP ${response.status}).`, "error");
+            showLocationsStatus(apiError(response, data, "locations.deleteFailed"), "error");
             return;
         }
         if (state.selectedLocation && state.selectedLocation.toLowerCase() === existing.name.toLowerCase()) {
             state.selectedLocation = "";
         }
         showLocationsStatus("");
-        await loadBooks();
+        await refresh();
         renderLocationsManager();
-        const suffix = count > 0 ? `; ${count} ${count === 1 ? "book is" : "books are"} now unassigned` : "";
-        showToast(`Location "${existing.name}" deleted${suffix}.`, "success");
+        showToast(t("locations.deleted", existing), "success");
     } catch (_) {
-        showLocationsStatus("Could not reach the server to delete the location.", "error");
+        showLocationsStatus(t("common.unreachable"), "error");
     } finally {
         state.locationsBusy = false;
+    }
+}
+
+/* -----------------------------------------------------------------
+   CSV IMPORT
+   ----------------------------------------------------------------- */
+function showImportStatus(message, kind) {
+    const el = $("importStatus");
+    el.hidden = !message;
+    el.textContent = message;
+    el.className = `status status-${kind || "info"}`;
+    $("importErrors").hidden = true;
+}
+
+function openImportDialog() {
+    $("importForm").reset();
+    showImportStatus("");
+    $("importDialog").showModal();
+}
+
+async function importCsv(file) {
+    $("importSubmitBtn").disabled = true;
+    showImportStatus(t("import.working"), "info");
+    try {
+        const response = await fetch("/api/import.csv", {
+            method: "POST",
+            headers: { "Content-Type": "text/csv" },
+            body: file,
+        });
+        const data = await readJson(response);
+        if (!response.ok) {
+            showImportStatus(apiError(response, data, "import.failed"), "error");
+            return;
+        }
+        const summary = [tn("import.added", data.imported)];
+        if (data.skipped) summary.push(tn("import.skipped", data.skipped));
+        if (data.errors.length) summary.push(tn("import.rejected", data.errors.length));
+        showImportStatus(summary.join(" "), data.errors.length ? "warn" : "success");
+        $("importErrors").hidden = !data.errors.length;
+        $("importErrors").innerHTML = data.errors
+            .map(({ row, code, value }) => {
+                const reason = t(`import.${code}`, { value });
+                return `<li>${escapeHtml(t("import.rowError", { row, reason }))}</li>`;
+            })
+            .join("");
+        $("importForm").reset();
+        state.page = 1;
+        await refresh();
+    } catch (_) {
+        showImportStatus(t("common.unreachable"), "error");
+    } finally {
+        $("importSubmitBtn").disabled = false;
     }
 }
 
@@ -1160,7 +1326,7 @@ function renderPagination(total) {
         return;
     }
     nav.hidden = false;
-    $("pageInfo").textContent = `Page ${state.page} of ${totalPages}`;
+    $("pageInfo").textContent = t("library.pageInfo", { page: state.page, total: totalPages });
     $("prevPageBtn").disabled = state.page <= 1;
     $("nextPageBtn").disabled = state.page >= totalPages;
 }
@@ -1318,27 +1484,60 @@ function init() {
         button.addEventListener("click", openLocationsDialog);
     });
 
-    const bookList = $("bookList");
-    if (bookList) {
-        bookList.addEventListener("change", (event) => {
+    for (const container of [$("bookList"), $("bookDetail")]) {
+        container.addEventListener("change", (event) => {
             const input = event.target.closest("[data-location-input]");
-            if (!input) return;
-            const id = Number(input.dataset.locationInput);
-            const book = state.books.find((item) => item.id === id);
-            const original = book && book.location ? book.location : "";
-            if (input.value.trim() === original.trim()) return;
-            updateBookLocation(id, input.value);
+            if (input) updateBookLocation(Number(input.dataset.locationInput), input.value);
         });
-
-        bookList.addEventListener("click", (event) => {
+        container.addEventListener("click", (event) => {
             const deleteButton = event.target.closest("[data-delete]");
-            if (!deleteButton) return;
-            const id = Number(deleteButton.dataset.delete);
-            if (!window.confirm("Delete this book copy?")) return;
-            deleteBook(id);
+            if (!deleteButton || !window.confirm(t("book.confirmDelete"))) return;
+            deleteBook(Number(deleteButton.dataset.delete));
         });
+        // Image errors do not bubble, so catch them on the way down.
+        container.addEventListener("error", replaceBrokenCover, true);
     }
 
+    document.addEventListener("click", (event) => {
+        const link = event.target.closest("[data-book-link], [data-library-link]");
+        // Leave opening in a new tab or window to the browser.
+        if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        navigate(link.getAttribute("href"));
+    });
+    window.addEventListener("popstate", showRoute);
+
+    const menu = $("topbarMenu");
+    document.addEventListener("click", (event) => {
+        // Close after choosing an item or clicking elsewhere, but not while picking a language.
+        if (!menu.contains(event.target) || event.target.closest(".menu-item")) menu.open = false;
+    });
+    menu.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || !menu.open) return;
+        menu.open = false;
+        menu.querySelector("summary").focus();
+    });
+
+    $("importBtn").addEventListener("click", openImportDialog);
+    $("closeImportBtn").addEventListener("click", () => $("importDialog").close());
+    $("importDialog").addEventListener("click", (event) => {
+        if (event.target === $("importDialog")) $("importDialog").close();
+    });
+    $("importForm").addEventListener("submit", (event) => {
+        event.preventDefault();
+        importCsv($("importFile").files[0]);
+    });
+
+    const languageSelect = $("languageSelect");
+    languageSelect.value = language;
+    languageSelect.addEventListener("change", () => {
+        setLanguage(languageSelect.value);
+        if (state.bookId === null) document.title = t("app.title");
+        refresh();
+    });
+
+    translatePage();
+    showRoute();
     initFacets();
     loadBooks();
 }

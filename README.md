@@ -2,7 +2,8 @@
 
 A small self-hosted **physical book catalog** written in Rust. It runs in a Proxmox LXC container or
 as a Docker image on `linux/amd64` and `linux/arm64`, and listens on `0.0.0.0:8080`. Data lives in
-PostgreSQL, or in one SQLite file (`/data/books.db` by default) when no PostgreSQL is configured. The browser UI is embedded in the binary and
+PostgreSQL, or in one SQLite file (`/data/books.db` by default) when no PostgreSQL is configured, and
+cover images in a directory next to it. The browser UI is embedded in the binary and
 works on phones and desktops — there is no separate mobile app and no CDN dependency.
 
 ## Features
@@ -36,6 +37,18 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
   text search over title/authors/ISBN, sorting (newest, title, author, year), location filter pills
   (`All`, `Unassigned`, and each managed location), inline location editing, delete, and UTF-8 CSV
   export with BOM for Excel.
+- **CSV import** of such an export, also after editing it in a spreadsheet, or of any UTF-8 CSV that
+  has at least `isbn13` and `title` columns. Books already in the library are skipped, missing
+  locations are created, and rows that cannot be read are listed. Import and export are in the
+  header menu.
+- **Book detail page** at `/books/{id}` with the full description, genres and all other metadata.
+  Click a cover or title in the library to open it.
+- **Saved covers.** Cover images are downloaded in the background and served from the server's own
+  disk, so they survive the metadata site removing them. Books added by older versions are caught up
+  on startup, one cover every 1.5 seconds. Until a cover is saved, the browser loads the original;
+  failed downloads are retried hourly.
+- **English and Slovak UI.** The browser's language decides at first; the selector in the header
+  overrides it for that browser. Texts are in `web/i18n.js`.
 - **PostgreSQL** for deployments (`DATABASE_URL`), **SQLite** for development and simple setups (via
   `rusqlite` with the `bundled` feature). Schema migrations run automatically on startup. No external
   C libraries are needed for cross-compilation.
@@ -72,6 +85,7 @@ Inside the container (`pct enter <id>`):
 | Restart | Debian: `systemctl restart home-library`, Alpine: `rc-service home-library restart` |
 | Logs | Debian: `journalctl -u home-library`, Alpine: `/var/log/home-library.log` |
 | Database backup | `su postgres -s /bin/sh -c "pg_dump homelibrary" > backup.sql` |
+| Saved covers | `/var/lib/home-library/covers` (back it up together with the database) |
 
 To use your own certificate, replace `server.crt` and `server.key` in `/etc/home-library/tls` (the key
 must be readable by the group `homelibrary`). The self-signed one is renewed by `update` when it has
@@ -105,7 +119,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -t home-library:latest --push .
 ```
 
-Run with a persistent `/data` volume:
+Run with a persistent `/data` volume, which holds the SQLite database and the covers (`/data/covers`).
+Keep the volume when using PostgreSQL too:
 
 ```bash
 docker run -d --name home-library \
@@ -133,6 +148,7 @@ Environment variables:
 | `PORT` | `8080` | Listen port; binds `0.0.0.0` |
 | `DATABASE_URL` | unset | PostgreSQL URL, e.g. `postgresql://user:password@host/db`. The connection is not encrypted: use a local socket or trusted network |
 | `DATABASE_PATH` | `/data/books.db` | SQLite database file, used when `DATABASE_URL` is unset; parent directories are created |
+| `COVERS_DIR` | `covers` beside `DATABASE_PATH`, so `/data/covers` | Directory for saved cover images; created if missing |
 | `TLS_CERT`, `TLS_KEY` | unset | PEM certificate and private key; when both are set the app serves HTTPS instead of HTTP |
 | `DATABAZEKNIH_SITE` | `https://www.databazeknih.cz` | Override for tests/local fixtures |
 | `OPENLIBRARY_SITE` | `https://openlibrary.org` | Override for tests/local fixtures |
@@ -146,6 +162,8 @@ All request/response JSON fields use `camelCase`.
 | `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13, fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
 | `GET /api/books?q=<text>&location=<location>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips. |
 | `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. |
+| `GET /api/books/{id}` | One saved book; unknown ids return `404`. |
+| `GET /api/books/{id}/cover` | The saved cover image. Redirects (`307`) to `coverUrl` while it is not saved yet; `404` with `code: "cover_not_found"` if the book has none. |
 | `PATCH /api/books/{id}` | Updates `location` (existing managed location name or `null` to clear) and/or editable metadata: `title`, `subtitle`, `authors`, `publisher`, `publishedYear`, `language`, `pages`, `rating`, `genres`, `description`, `coverUrl`, `sourceId`, `sourceUrl`. Returns the updated book. |
 | `DELETE /api/books/{id}` | Deletes a copy (`204`); unknown ids return `404`. |
 | `GET /api/locations` | Lists managed locations with `id`, `name`, and `bookCount`, sorted case-insensitively. |
@@ -153,8 +171,9 @@ All request/response JSON fields use `camelCase`.
 | `PATCH /api/locations/{id}` | Renames a location (`{"name":"New name"}`) and updates all books assigned to it. Duplicate names return `409 duplicate_location`; unknown ids return `404 location_not_found`. |
 | `DELETE /api/locations/{id}` | Deletes a location (`204`) and sets its books to unassigned; unknown ids return `404 location_not_found`. |
 | `GET /api/export.csv` | Full catalog as UTF-8 CSV with BOM, quoted fields, CRLF line endings and `Content-Disposition: attachment`. |
+| `POST /api/import.csv` | Adds books from a CSV request body (`Content-Type: text/csv`, UTF-8, at most 20 MB) and returns `{"imported": 2, "skipped": 1, "errors": [{"row": 5, "code": "invalid_isbn", "value": "123"}]}`. The first row names the columns as in the export; unknown ones are ignored. Commas, semicolons and tabs work as delimiters; multiple authors or genres are separated by `;`. For each ISBN, only copies beyond those already owned are added, so repeating an import changes nothing. |
 | `GET /healthz` | `200` with body `ok`. |
-| `GET /` | Embedded browser UI. Static assets live under `/assets/`. |
+| `GET /`, `GET /books/{id}` | Embedded browser UI. Static assets live under `/assets/`. |
 
 ### Lookup response
 
@@ -305,6 +324,7 @@ The test suite covers:
 - Managed location CRUD, case-insensitive duplicate rejection, unknown-location rejection,
   rename propagation, delete-unassign behavior, and migration/merging of existing free-text
   locations.
+- Cover downloads, replacement and cleanup, and that every UI text exists in both languages.
 - Embedded UI assets and bundled scanner fallback presence.
 
 The database tests use in-memory SQLite. To run them against PostgreSQL instead (each test creates its

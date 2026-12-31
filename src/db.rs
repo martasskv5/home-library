@@ -144,6 +144,8 @@ pub struct NewBook {
     pub cover_url: Option<String>,
     pub source_url: Option<String>,
     pub location: Option<String>,
+    /// Kept when importing; `None` means now.
+    pub created_at: Option<String>,
 }
 
 /// Dynamic column value, used for query parameters, result columns and `update_book` (whose column
@@ -532,14 +534,58 @@ impl Db {
         })
     }
 
+    /// Insert books from a file, creating locations that do not exist yet. The library ends up
+    /// with at least as many copies of each ISBN as the file lists, so importing a file twice
+    /// changes nothing. Returns how many were inserted; the rest were already there.
+    pub fn import_books(&self, books: &[NewBook]) -> DbResult<usize> {
+        self.with_tx(|tx| {
+            let mut already_owned: HashMap<&str, i64> = HashMap::new();
+            let mut inserted = 0;
+            for book in books {
+                if !already_owned.contains_key(book.isbn13.as_str()) {
+                    let owned = count_by_isbn_with(tx, &book.isbn13)?;
+                    already_owned.insert(&book.isbn13, owned);
+                }
+                let owned = already_owned.entry(&book.isbn13).or_default();
+                if *owned > 0 {
+                    *owned -= 1;
+                    continue;
+                }
+                let mut book = book.clone();
+                if let Some(name) = book.location.take() {
+                    let existing = location_by_key_with(tx, &location_key(&name))?;
+                    if existing.is_none() {
+                        insert_location_with(tx, &name)?;
+                    }
+                    book.location = Some(existing.map_or(name, |location| location.name));
+                }
+                insert_book_with(tx, &book)?;
+                inserted += 1;
+            }
+            Ok(inserted)
+        })
+    }
+
     #[cfg(test)]
     pub fn insert_book(&self, new: &NewBook) -> DbResult<Book> {
         self.with_tx(|tx| insert_book_with(tx, new))
     }
 
-    #[cfg(test)]
     pub fn get_book(&self, id: i64) -> DbResult<Option<Book>> {
         self.with_tx(|tx| get_book_with(tx, id))
+    }
+
+    /// Id and cover URL of every book that has one, newest first.
+    pub fn cover_urls(&self) -> DbResult<Vec<(i64, String)>> {
+        self.with_tx(|tx| {
+            tx.query(
+                "SELECT id, cover_url FROM books WHERE cover_url IS NOT NULL ORDER BY id DESC",
+                &[],
+            )?
+            .iter()
+            .map(|row| Ok((row.int(0)?, row.text(1)?)))
+            .collect()
+        })
     }
 
     /// Newest-first list, optionally filtered by full-text search over title, authors and ISBN,
@@ -653,10 +699,7 @@ impl Db {
             if let Some(existing) = location_by_key_with(tx, &key)? {
                 return Ok(CreateLocationOutcome::Duplicate(existing));
             }
-            let id = tx.query_int(
-                "INSERT INTO locations (name, normalized_name) VALUES (?1, ?2) RETURNING id",
-                &[cleaned.into(), key.as_str().into()],
-            )?;
+            let id = insert_location_with(tx, cleaned)?;
             let location = get_location_with(tx, id)?
                 .ok_or(DbError::Unexpected("created location is missing"))?;
             Ok(CreateLocationOutcome::Created(location))
@@ -879,10 +922,17 @@ fn location_by_key_with(tx: &mut Tx<'_>, key: &str) -> DbResult<Option<Location>
     .transpose()
 }
 
+fn insert_location_with(tx: &mut Tx<'_>, cleaned: &str) -> DbResult<i64> {
+    tx.query_int(
+        "INSERT INTO locations (name, normalized_name) VALUES (?1, ?2) RETURNING id",
+        &[cleaned.into(), location_key(cleaned).as_str().into()],
+    )
+}
+
 fn insert_book_with(tx: &mut Tx<'_>, new: &NewBook) -> DbResult<Book> {
     let authors = encode_list(&new.authors);
     let genres = encode_optional_list(&new.genres);
-    let created_at = now_iso8601();
+    let created_at = new.created_at.clone().unwrap_or_else(now_iso8601);
     let id = tx.query_int(
         "INSERT INTO books (
             isbn13, source_id, title, subtitle, authors, publisher, published_year,
@@ -1146,6 +1196,7 @@ mod tests {
             cover_url: Some("https://example.test/cover.jpg".into()),
             source_url: Some("https://www.databazeknih.cz/prehled-knihy/kniha-528635".into()),
             location: None,
+            created_at: None,
         }
     }
 

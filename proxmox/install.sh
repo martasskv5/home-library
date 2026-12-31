@@ -22,6 +22,7 @@ RUST_VERSION=1.90.0
 APP_USER=homelibrary # also the PostgreSQL role and database, so peer authentication just works
 BIN=/usr/local/bin/home-library
 CONF=/etc/home-library
+COVERS=/var/lib/home-library/covers
 VERSION_FILE=$CONF/version
 LOG=/var/log/home-library-install.log
 WORK=""
@@ -220,6 +221,16 @@ write_config() {
   chmod 640 "$CONF/env"
 }
 
+# Also runs on updates: installations from before covers were saved lack the setting.
+prepare_covers() {
+  if grep '^COVERS_DIR=' "$CONF/env"; then return 0; fi
+  mkdir -p "$COVERS"
+  chown "$APP_USER:$APP_USER" "${COVERS%/*}" "$COVERS"
+  chmod 750 "${COVERS%/*}" "$COVERS"
+  # The leading newline guards against a hand-edited file without one at its end.
+  printf '\nCOVERS_DIR=%s\n' "$COVERS" >>"$CONF/env"
+}
+
 write_service() {
   if [[ $OS == alpine ]]; then
     cat >/etc/init.d/home-library <<RC
@@ -376,6 +387,7 @@ if [[ $FIRST_INSTALL == yes ]]; then
   if [[ $HTTPS == yes ]]; then run "Creating a self-signed certificate" create_certificate; fi
   run "Writing the configuration" write_config
 fi
+run "Preparing the cover directory" prepare_covers
 run "Creating the service" write_service
 run "Starting Home Library" deploy
 run "Creating the update command" write_update_command

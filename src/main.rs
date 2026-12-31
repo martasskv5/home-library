@@ -1,6 +1,8 @@
 //! Self-hosted physical book catalog with ISBN lookup, stored in PostgreSQL or SQLite.
 
+mod covers;
 mod db;
+mod import;
 mod isbn;
 mod lookup;
 mod openlibrary;
@@ -9,25 +11,29 @@ mod source;
 mod web;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Multipart, Path, Query as QueryParams, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query as QueryParams, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
+use covers::Covers;
 use db::{
     BookSort, CreateLocationOutcome, Db, DbError, FieldValue, InsertOutcome, Location, NewBook,
     RenameLocationOutcome, clean_location_name,
 };
+use import::CsvError;
 use isbn::{IsbnError, normalize_to_isbn13};
 use lookup::{IsbnLookup, LookupError, LookupMetadata, MetadataService};
 use source::SITE;
@@ -39,6 +45,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(17);
 struct AppState<L: IsbnLookup> {
     db: Db,
     lookup: Arc<L>,
+    covers: Covers,
 }
 
 #[tokio::main]
@@ -66,7 +73,9 @@ async fn main() {
             (db, path)
         }
     };
-    let app = routes(db, MetadataService::new(&site, &openlibrary_site));
+    let covers = Covers::new(covers_dir());
+    tokio::spawn(covers.clone().run(db.clone()));
+    let app = routes(db, MetadataService::new(&site, &openlibrary_site), covers);
 
     let tls = match (env_value("TLS_CERT"), env_value("TLS_KEY")) {
         (Some(cert), Some(key)) => {
@@ -111,15 +120,27 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+/// `COVERS_DIR`, or `covers` next to the SQLite database file (`/data/covers` by default).
+fn covers_dir() -> PathBuf {
+    if let Some(dir) = env_value("COVERS_DIR") {
+        return dir.into();
+    }
+    let database = env_value("DATABASE_PATH").unwrap_or_else(|| DEFAULT_DATABASE_PATH.to_string());
+    PathBuf::from(database).with_file_name("covers")
+}
+
 fn fail(message: String) -> ! {
     eprintln!("[home-library] {message}");
     std::process::exit(1);
 }
 
-fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
+fn routes<L: IsbnLookup>(db: Db, lookup: L, covers: Covers) -> Router {
     Router::new()
         .route("/", get(web::index))
+        // The browser script reads the id from the address.
+        .route("/books/{id}", get(web::index))
         .route("/assets/styles.css", get(web::styles))
+        .route("/assets/i18n.js", get(web::i18n_js))
         .route("/assets/app.js", get(web::app_js))
         .route("/assets/html5-qrcode.min.js", get(web::html5_qrcode))
         .route("/healthz", get(healthz))
@@ -130,8 +151,11 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
         )
         .route(
             "/api/books/{id}",
-            axum::routing::patch(api_patch_book::<L>).delete(api_delete_book::<L>),
+            get(api_get_book::<L>)
+                .patch(api_patch_book::<L>)
+                .delete(api_delete_book::<L>),
         )
+        .route("/api/books/{id}/cover", get(api_book_cover::<L>))
         .route(
             "/api/locations",
             get(api_list_locations::<L>).post(api_create_location::<L>),
@@ -141,10 +165,20 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L) -> Router {
             axum::routing::patch(api_rename_location::<L>).delete(api_delete_location::<L>),
         )
         .route("/api/export.csv", get(api_export_csv::<L>))
-        .route("/api/barcode/decode", post(api_decode_barcode::<L>))
+        .route(
+            "/api/import.csv",
+            post(api_import_csv::<L>).layer(DefaultBodyLimit::max(MAX_CSV_BYTES)),
+        )
+        .route(
+            "/api/barcode/decode",
+            // Slightly above the photo limit, so that the handler can report a too large photo.
+            post(api_decode_barcode::<L>)
+                .layer(DefaultBodyLimit::max(MAX_PHOTO_BYTES as usize + (1 << 20))),
+        )
         .with_state(Arc::new(AppState {
             db,
             lookup: Arc::new(lookup),
+            covers,
         }))
 }
 
@@ -411,6 +445,7 @@ async fn api_create_book<L: IsbnLookup>(
 
     match app.db.insert_book_checked(&new_book, confirmed) {
         Ok(InsertOutcome::Inserted(book)) => {
+            app.covers.wake();
             let mut response = (StatusCode::CREATED, Json(book.clone())).into_response();
             if let Ok(location) = HeaderValue::from_str(&format!("/api/books/{}", book.id)) {
                 response.headers_mut().insert(header::LOCATION, location);
@@ -454,7 +489,57 @@ fn validate_new_book(request: NewBookRequest) -> Result<NewBook, String> {
         cover_url: clean_optional(request.cover_url),
         source_url: clean_optional(request.source_url),
         location: clean_optional(request.location),
+        created_at: None,
     })
+}
+
+async fn api_get_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match app.db.get_book(id) {
+        Ok(Some(book)) => Json(book).into_response(),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => database_error(error),
+    }
+}
+
+/// The saved cover, or a redirect to the original image while it has not been saved.
+async fn api_book_cover<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+    request_headers: HeaderMap,
+) -> Response {
+    let book = match app.db.get_book(id) {
+        Ok(Some(book)) => book,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => return database_error(error),
+    };
+    let Some(url) = book.cover_url.as_deref().and_then(covers::http_url) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "cover_not_found",
+            "This book has no cover.",
+        );
+    };
+    let Some(cover) = app.covers.load(id, &url).await else {
+        let no_store = [(header::CACHE_CONTROL, "no-store")];
+        return (no_store, Redirect::temporary(url.as_str())).into_response();
+    };
+    let etag = format!("\"{}\"", cover.name);
+    let unchanged = request_headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value.as_bytes() == etag.as_bytes());
+    let headers = [
+        (header::ETAG, etag.as_str()),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::CONTENT_TYPE, cover.content_type),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    if unchanged {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, cover.bytes).into_response()
 }
 
 async fn api_patch_book<L: IsbnLookup>(
@@ -495,7 +580,14 @@ async fn api_patch_book<L: IsbnLookup>(
     }
 
     match app.db.update_book(id, &updates) {
-        Ok(Some(book)) => Json(book).into_response(),
+        Ok(Some(book)) => {
+            if updates.iter().any(|(column, _)| *column == "cover_url") {
+                let current = book.cover_url.as_deref().and_then(covers::http_url);
+                app.covers.prune(id, current.as_ref()).await;
+                app.covers.wake();
+            }
+            Json(book).into_response()
+        }
         Ok(None) => api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
         Err(error) => database_error(error),
     }
@@ -746,7 +838,10 @@ async fn api_delete_book<L: IsbnLookup>(
     Path(id): Path<i64>,
 ) -> Response {
     match app.db.delete_book(id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            app.covers.prune(id, None).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
         Err(error) => database_error(error),
     }
@@ -765,6 +860,70 @@ async fn api_export_csv<L: IsbnLookup>(State(app): State<Arc<AppState<L>>>) -> R
                 HeaderValue::from_static("attachment; filename=\"books.csv\""),
             );
             response
+        }
+        Err(error) => database_error(error),
+    }
+}
+
+const MAX_CSV_BYTES: usize = 20 << 20;
+
+/// Import valid rows and report the others.
+async fn api_import_csv<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    // Other sites cannot send this type without permission, unlike a plain form or text post.
+    let is_csv = headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/csv"));
+    if !is_csv {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request",
+            "Send the file as the request body with Content-Type: text/csv.",
+        );
+    }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "csv_too_large",
+                &format!("The file is larger than {} MB.", MAX_CSV_BYTES >> 20),
+            );
+        }
+        Err(rejection) => {
+            return api_error(
+                rejection.status(),
+                "upload_read_error",
+                "Could not read the uploaded file.",
+            );
+        }
+    };
+    let (books, errors) = match import::parse_books(&body) {
+        Ok(parsed) => parsed,
+        Err(CsvError::NotUtf8) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "csv_not_utf8",
+                "The file is not in UTF-8. In Excel, save it as \"CSV UTF-8\".",
+            );
+        }
+        Err(CsvError::MissingColumns) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "csv_missing_columns",
+                "The first row must name the columns and include isbn13 and title.",
+            );
+        }
+    };
+    match app.db.import_books(&books) {
+        Ok(imported) => {
+            app.covers.wake();
+            let skipped = books.len() - imported;
+            Json(json!({ "imported": imported, "skipped": skipped, "errors": errors }))
+                .into_response()
         }
         Err(error) => database_error(error),
     }
@@ -792,14 +951,23 @@ fn normalize_decoded_barcode(raw: &str) -> Result<String, IsbnError> {
     normalize_to_isbn13(last_token)
 }
 
+const MAX_PHOTO_BYTES: u64 = 25 << 20;
+
+fn photo_too_large() -> Response {
+    api_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "file_too_large",
+        &format!("File exceeds the {} MB size limit.", MAX_PHOTO_BYTES >> 20),
+    )
+}
+
 async fn api_decode_barcode<L: IsbnLookup>(
     State(_app): State<Arc<AppState<L>>>,
     mut multipart: Multipart,
 ) -> Response {
-    const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024; // 25 MB
-
     let mut field = match multipart.next_field().await {
         Ok(Some(field)) => field,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => return photo_too_large(),
         _ => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -858,6 +1026,9 @@ async fn api_decode_barcode<L: IsbnLookup>(
             Ok(None) => break,
             Err(error) => {
                 let _ = tokio::fs::remove_file(&temp_path).await;
+                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    return photo_too_large();
+                }
                 eprintln!("[home-library] failed reading upload field: {error}");
                 return api_error(
                     StatusCode::BAD_REQUEST,
@@ -867,16 +1038,9 @@ async fn api_decode_barcode<L: IsbnLookup>(
             }
         };
         written += chunk.len() as u64;
-        if written > MAX_FILE_SIZE {
+        if written > MAX_PHOTO_BYTES {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            return api_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "file_too_large",
-                &format!(
-                    "File exceeds the {MB} MB size limit.",
-                    MB = MAX_FILE_SIZE / (1024 * 1024)
-                ),
-            );
+            return photo_too_large();
         }
         if let Err(error) = file.write_all(&chunk).await {
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -889,6 +1053,16 @@ async fn api_decode_barcode<L: IsbnLookup>(
         }
     }
 
+    // Dropping the file does not wait for its last write.
+    if let Err(error) = file.flush().await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        eprintln!("[home-library] failed writing temp file {temp_path}: {error}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "temp_file_error",
+            "Could not store the uploaded photo temporarily.",
+        );
+    }
     drop(file);
 
     // Run zbarimg --raw -q with a 5 second timeout.
@@ -1055,6 +1229,155 @@ mod tests {
             source_url: Some("https://www.databazeknih.cz/prehled-knihy/kniha-528635".into()),
             source: "databazeknih".into(),
         }
+    }
+
+    fn routes(db: Db, lookup: FakeLookup) -> Router {
+        super::routes(db, lookup, Covers::new("/nonexistent/covers".into()))
+    }
+
+    #[tokio::test]
+    async fn csv_import_restores_an_export_and_can_be_repeated() {
+        async fn import(app: &Router, content_type: &str, csv: Vec<u8>) -> (StatusCode, Value) {
+            let request = Request::post("/api/import.csv")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(csv))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, json_body(&bytes))
+        }
+        fn app_with(db: &Db) -> Router {
+            let response = FakeResponse::NotFound;
+            routes(db.clone(), FakeLookup { response })
+        }
+
+        let source = Db::open_in_memory().unwrap();
+        source.create_location("Kuchyňa").unwrap();
+        let book = NewBook {
+            isbn13: "9788055189376".into(),
+            title: "Tajný \"život\", kníh".into(),
+            authors: vec!["Tolkien, J. R. R.".into(), "Tom Mole".into()],
+            pages: Some(240),
+            rating: Some(4.15),
+            genres: vec!["Literatúra".into()],
+            description: Some("Prvý riadok\n\nDruhý; riadok".into()),
+            location: Some("Kuchyňa".into()),
+            created_at: Some("2020-01-02T03:04:05Z".into()),
+            ..NewBook::default()
+        };
+        source.insert_book(&book).unwrap();
+        source.insert_book(&book).unwrap(); // a second copy
+        let (_, _, csv) = request(app_with(&source), "GET", "/api/export.csv", None).await;
+
+        let target = Db::open_in_memory().unwrap();
+        target.create_location("KUCHYŇA").unwrap();
+        let app = app_with(&target);
+        let (status, result) = import(&app, "text/csv", csv.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({ "imported": 2, "skipped": 0, "errors": [] }));
+        let mut expected = source.list_books(None, None).unwrap();
+        for book in &mut expected {
+            book.location = Some("KUCHYŇA".into());
+        }
+        let mut restored = target.list_books(None, None).unwrap();
+        restored.sort_by_key(|book| book.id);
+        expected.sort_by_key(|book| book.id);
+        assert_eq!(restored, expected);
+
+        let (_, result) = import(&app, "text/csv; charset=utf-8", csv.clone()).await;
+        assert_eq!(result["imported"], 0);
+        assert_eq!(result["skipped"], 2);
+
+        let new_location = "isbn,title,location\n9780306406157,Nová,Pivnica\nzle,Zlá,\n";
+        let (_, result) = import(&app, "text/csv", new_location.into()).await;
+        assert_eq!(result["imported"], 1);
+        assert_eq!(
+            result["errors"],
+            json!([{ "row": 3, "code": "invalid_isbn", "value": "zle" }])
+        );
+        assert_eq!(target.list_locations().unwrap().len(), 2);
+
+        let (status, _) = import(&app, "text/plain", csv).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let (status, result) = import(&app, "text/csv", b"a,b\n1,2".to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(result["code"], "csv_missing_columns");
+        let (status, result) = import(&app, "text/csv", vec![b'a'; MAX_CSV_BYTES + 1]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(result["code"], "csv_too_large");
+        // Larger than the framework's default limit of 2 MB.
+        let mut large = b"isbn,title,description\n9780306406157,Nov\xc3\xa1,".to_vec();
+        large.resize(3 << 20, b'x');
+        let (status, _) = import(&app, "text/csv", large).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn serves_book_details_and_covers() {
+        let dir = std::env::temp_dir().join(format!("home-library-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = super::routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+            Covers::new(dir.clone()),
+        );
+        let url = "https://example.test/cover.jpg";
+        let new_book =
+            json!({ "isbn13": "9788055189376", "title": "Tajný život kníh", "coverUrl": url });
+        let (_, _, body) = request(app.clone(), "POST", "/api/books", Some(new_book)).await;
+        assert_eq!(json_body(&body)["id"], 1);
+
+        let (status, headers, _) = request(app.clone(), "GET", "/books/1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        let (status, _, body) = request(app.clone(), "GET", "/api/books/1", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["title"], "Tajný život kníh");
+        let (status, _, body) = request(app.clone(), "GET", "/api/books/2", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&body)["code"], "book_not_found");
+
+        // Not downloaded yet: the browser is sent to the original.
+        let cover = "/api/books/1/cover";
+        let (status, headers, _) = request(app.clone(), "GET", cover, None).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(headers[header::LOCATION], url);
+
+        let file = dir.join("1-3f23178710673b0f");
+        std::fs::write(&file, b"\xff\xd8\xffjpeg").unwrap();
+        let (status, headers, body) = request(app.clone(), "GET", cover, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(body, b"\xff\xd8\xffjpeg");
+        let cached = Request::builder()
+            .uri(cover)
+            .header(header::IF_NONE_MATCH, &headers[header::ETAG])
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(cached).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        // Other fields leave the file alone; removing the cover deletes it.
+        let retitle = Some(json!({ "title": "Nový názov" }));
+        request(app.clone(), "PATCH", "/api/books/1", retitle).await;
+        assert!(file.exists());
+        let clear = Some(json!({ "coverUrl": null }));
+        request(app.clone(), "PATCH", "/api/books/1", clear).await;
+        assert!(!file.exists());
+        let (status, _, body) = request(app.clone(), "GET", cover, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&body)["code"], "cover_not_found");
+
+        let other_book = dir.join("11-0000000000000000");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&other_book, b"").unwrap();
+        request(app, "DELETE", "/api/books/1", None).await;
+        assert!(!file.exists());
+        assert!(other_book.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn request(
@@ -1780,6 +2103,36 @@ mod tests {
         assert!(normalize_decoded_barcode("").is_err());
         assert!(normalize_decoded_barcode("   ").is_err());
         assert!(normalize_decoded_barcode("ABC123").is_err());
+    }
+
+    #[tokio::test]
+    async fn barcode_decode_accepts_photos_up_to_its_own_limit() {
+        let app = routes(
+            Db::open_in_memory().unwrap(),
+            FakeLookup {
+                response: FakeResponse::NotFound,
+            },
+        );
+        let limit = MAX_PHOTO_BYTES as usize;
+        for (size, expected) in [
+            (4 << 20, "no_barcode"),
+            (limit, "no_barcode"),
+            (limit + 1, "file_too_large"),
+            (limit + (5 << 20), "file_too_large"),
+        ] {
+            let mut body = b"--x\r\nContent-Disposition: form-data; name=\"file\"; \
+                filename=\"a.jpg\"\r\n\r\n"
+                .to_vec();
+            body.resize(body.len() + size, b'x');
+            body.extend_from_slice(b"\r\n--x--\r\n");
+            let request = Request::post("/api/barcode/decode")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(json_body(&bytes)["code"], expected, "{size} bytes");
+        }
     }
 
     #[tokio::test]

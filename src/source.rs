@@ -18,7 +18,8 @@ pub const SITE: &str = "https://www.databazeknih.cz";
 /// More result pages than this would make a single lookup too slow at the site's 1500 ms pacing.
 pub const MAX_LIMIT: usize = 5;
 
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0";
+pub const USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_BUDGET: Duration = Duration::from_millis(8200);
 const MAX_BODY_BYTES: usize = 4 << 20;
