@@ -4,7 +4,7 @@
 //! setup and is what local development and the tests use. Queries are written once with `?1`-style
 //! placeholders against the common SQL subset; only the schema and year sorting differ.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -613,70 +613,110 @@ impl Db {
     /// and/or an exact (case-insensitive) location. `location = "__unassigned__"` selects books
     /// without a location.
     pub fn list_books(&self, query: Option<&str>, location: Option<&str>) -> DbResult<Vec<Book>> {
-        let (books, _) = self.list_books_page(query, location, BookSort::Newest, None, 0)?;
-        Ok(books)
+        let (where_sql, values) = search_clause(query, location);
+        self.with_tx(|tx| {
+            tx.query(
+                &format!(
+                    "SELECT {BOOK_COLUMNS} FROM books{where_sql} ORDER BY {}",
+                    BookSort::Newest.order_by(tx.dialect())
+                ),
+                &values,
+            )?
+            .iter()
+            .map(book_from_row)
+            .collect()
+        })
     }
 
-    /// Same filtering as `list_books`, with ordering, optional `LIMIT`/`OFFSET` and the total
-    /// number of matching rows (before pagination).
+    /// One page of the books matching all `filters`, with the number of matching books and the
+    /// authors, genres and years to filter by, counted over the whole library.
     pub fn list_books_page(
         &self,
-        query: Option<&str>,
-        location: Option<&str>,
+        filters: &BookFilters,
         sort: BookSort,
         limit: Option<usize>,
         offset: usize,
-    ) -> DbResult<(Vec<Book>, i64)> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut values: Vec<FieldValue> = Vec::new();
-
-        if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
-            // Find a complete number however it is written.
-            let number = normalize_book_number(query);
-            let query = number.as_deref().unwrap_or(query);
-            values.push(FieldValue::Text(format!("%{}%", escape_like(query))));
-            let n = values.len();
-            clauses.push(format!(
-                "(lower(title) LIKE lower(?{n}) ESCAPE '\\'
-                  OR lower(authors) LIKE lower(?{n}) ESCAPE '\\'
-                  OR isbn13 LIKE ?{n} ESCAPE '\\')"
-            ));
-        }
-
-        if let Some(location) = location.map(str::trim).filter(|value| !value.is_empty()) {
-            if location == UNASSIGNED_FILTER {
-                clauses.push("(location IS NULL OR trim(location) = '')".into());
-            } else {
-                values.push(location.into());
-                clauses.push(format!("lower(location) = lower(?{})", values.len()));
-            }
-        }
-
-        let mut where_sql = String::new();
-        if !clauses.is_empty() {
-            where_sql.push_str(" WHERE ");
-            where_sql.push_str(&clauses.join(" AND "));
-        }
-
+    ) -> DbResult<BookPage> {
+        let (where_sql, values) = search_clause(filters.query, filters.location);
         self.with_tx(|tx| {
-            let total = tx.query_int(&format!("SELECT COUNT(*) FROM books{where_sql}"), &values)?;
+            // Authors and genres are stored as JSON lists, so they are matched here, not in SQL.
+            let rows = tx.query(
+                &format!(
+                    "SELECT id, authors, genres, published_year FROM books{where_sql} ORDER BY {}",
+                    sort.order_by(tx.dialect())
+                ),
+                &values,
+            )?;
+            let mut ids = Vec::new();
+            let mut authors = FacetCounter::default();
+            let mut genres = FacetCounter::default();
+            let mut years: BTreeMap<i64, usize> = BTreeMap::new();
+            for row in &rows {
+                let book_authors = decode_list(&row.text(1)?);
+                let book_genres = row
+                    .opt_text(2)?
+                    .map(|raw| decode_list(&raw))
+                    .unwrap_or_default();
+                let year = row.opt_text(3)?.as_deref().and_then(leading_year);
 
-            let mut sql = format!(
-                "SELECT {BOOK_COLUMNS} FROM books{where_sql} ORDER BY {}",
-                sort.order_by(tx.dialect())
-            );
-            if let Some(limit) = limit {
-                values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
-                values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
-                let n = values.len();
-                sql.push_str(&format!(" LIMIT ?{} OFFSET ?{n}", n - 1));
+                let author_ok = filters.matches_author(&book_authors);
+                let genre_ok = filters.matches_genre(&book_genres);
+                let year_ok = filters.matches_year(year);
+                if author_ok && genre_ok && year_ok {
+                    ids.push(row.int(0)?);
+                }
+                // A filter does not narrow its own choices, so another one can be picked.
+                if genre_ok && year_ok {
+                    authors.add(&book_authors);
+                }
+                if author_ok && year_ok {
+                    genres.add(&book_genres);
+                }
+                if author_ok
+                    && genre_ok
+                    && let Some(year) = year
+                {
+                    *years.entry(year).or_default() += 1;
+                }
             }
-            let books = tx
-                .query(&sql, &values)?
-                .iter()
-                .map(book_from_row)
-                .collect::<DbResult<Vec<_>>>()?;
-            Ok((books, total))
+
+            let total = ids.len();
+            let page: Vec<i64> = ids
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect();
+            let mut found: HashMap<i64, Book> = HashMap::new();
+            for chunk in page.chunks(500) {
+                let list = chunk
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                for row in tx.query(
+                    &format!("SELECT {BOOK_COLUMNS} FROM books WHERE id IN ({list})"),
+                    &[],
+                )? {
+                    let book = book_from_row(&row)?;
+                    found.insert(book.id, book);
+                }
+            }
+            Ok(BookPage {
+                books: page.iter().filter_map(|id| found.remove(id)).collect(),
+                total,
+                facets: Facets {
+                    authors: authors.into_facets(),
+                    genres: genres.into_facets(),
+                    years: years
+                        .into_iter()
+                        .rev()
+                        .map(|(year, count)| Facet {
+                            name: year.to_string(),
+                            count,
+                        })
+                        .collect(),
+                },
+            })
         })
     }
 
@@ -997,6 +1037,143 @@ fn get_book_with(tx: &mut Tx<'_>, id: i64) -> DbResult<Option<Book>> {
     .transpose()
 }
 
+/// What the library view is narrowed to. The default matches every book.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BookFilters<'a> {
+    /// Part of the title, an author or the ISBN.
+    pub query: Option<&'a str>,
+    /// Location name, or `UNASSIGNED_FILTER`.
+    pub location: Option<&'a str>,
+    /// Part of an author's name, or the whole name with `author_exact`.
+    pub author: Option<&'a str>,
+    pub author_exact: bool,
+    /// Whole genre name.
+    pub genre: Option<&'a str>,
+    pub year_min: Option<i64>,
+    pub year_max: Option<i64>,
+}
+
+impl BookFilters<'_> {
+    fn matches_author(&self, authors: &[String]) -> bool {
+        self.author.is_none_or(|wanted| {
+            let wanted = wanted.to_lowercase();
+            authors.iter().any(|author| {
+                let author = author.to_lowercase();
+                if self.author_exact {
+                    author == wanted
+                } else {
+                    author.contains(&wanted)
+                }
+            })
+        })
+    }
+
+    fn matches_genre(&self, genres: &[String]) -> bool {
+        self.genre.is_none_or(|wanted| {
+            let wanted = wanted.to_lowercase();
+            genres.iter().any(|genre| genre.to_lowercase() == wanted)
+        })
+    }
+
+    fn matches_year(&self, year: Option<i64>) -> bool {
+        self.year_min
+            .is_none_or(|min| year.is_some_and(|year| year >= min))
+            && self
+                .year_max
+                .is_none_or(|max| year.is_some_and(|year| year <= max))
+    }
+}
+
+#[derive(Debug)]
+pub struct BookPage {
+    pub books: Vec<Book>,
+    /// Matching books on all pages.
+    pub total: usize,
+    pub facets: Facets,
+}
+
+/// Values to filter by: authors and genres by number of books, years from the newest.
+#[derive(Debug, Serialize)]
+pub struct Facets {
+    pub authors: Vec<Facet>,
+    pub genres: Vec<Facet>,
+    pub years: Vec<Facet>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Facet {
+    pub name: String,
+    pub count: usize,
+}
+
+/// Counts books per name, ignoring case.
+#[derive(Default)]
+struct FacetCounter(HashMap<String, Facet>);
+
+impl FacetCounter {
+    fn add(&mut self, names: &[String]) {
+        let mut seen = HashSet::new();
+        for name in names {
+            let key = name.to_lowercase();
+            if seen.insert(key.clone()) {
+                self.0
+                    .entry(key)
+                    .or_insert_with(|| Facet {
+                        name: name.clone(),
+                        count: 0,
+                    })
+                    .count += 1;
+            }
+        }
+    }
+
+    fn into_facets(self) -> Vec<Facet> {
+        let mut facets: Vec<_> = self.0.into_iter().collect();
+        facets.sort_by(|(key_a, a), (key_b, b)| b.count.cmp(&a.count).then(key_a.cmp(key_b)));
+        facets.into_iter().map(|(_, facet)| facet).collect()
+    }
+}
+
+/// "1984", also when something follows the year.
+fn leading_year(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    let end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    raw[..end].parse().ok()
+}
+
+/// The `WHERE` part, possibly empty, for a search text and a location.
+fn search_clause(query: Option<&str>, location: Option<&str>) -> (String, Vec<FieldValue>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<FieldValue> = Vec::new();
+
+    if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+        // Find a complete number however it is written.
+        let number = normalize_book_number(query);
+        let query = number.as_deref().unwrap_or(query);
+        values.push(FieldValue::Text(format!("%{}%", escape_like(query))));
+        let n = values.len();
+        clauses.push(format!(
+            "(lower(title) LIKE lower(?{n}) ESCAPE '\\'
+              OR lower(authors) LIKE lower(?{n}) ESCAPE '\\'
+              OR isbn13 LIKE ?{n} ESCAPE '\\')"
+        ));
+    }
+
+    if let Some(location) = location.map(str::trim).filter(|value| !value.is_empty()) {
+        if location == UNASSIGNED_FILTER {
+            clauses.push("(location IS NULL OR trim(location) = '')".into());
+        } else {
+            values.push(location.into());
+            clauses.push(format!("lower(location) = lower(?{})", values.len()));
+        }
+    }
+
+    if clauses.is_empty() {
+        return (String::new(), values);
+    }
+    (format!(" WHERE {}", clauses.join(" AND ")), values)
+}
+
 fn book_from_row(row: &Row) -> DbResult<Book> {
     let authors_raw = row.text(5)?;
     let genres_raw = row.opt_text(11)?;
@@ -1203,6 +1380,111 @@ mod tests {
         .unwrap()
     }
 
+    fn page(
+        db: &Db,
+        query: Option<&str>,
+        sort: BookSort,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> (Vec<Book>, usize) {
+        let filters = BookFilters {
+            query,
+            ..Default::default()
+        };
+        let page = db.list_books_page(&filters, sort, limit, offset).unwrap();
+        (page.books, page.total)
+    }
+
+    #[test]
+    fn facets_count_the_whole_library_and_filter_every_page() {
+        let db = test_db();
+        for (title, authors, genres, year) in [
+            ("A", vec!["Roald Dahl"], vec!["Pro děti", "Romány"], "1970"),
+            ("B", vec!["Roald Dahl"], vec!["pro děti"], "1982"),
+            (
+                "C",
+                vec!["Tom Mole", "Roald Dahl"],
+                vec!["Historie"],
+                "2019",
+            ),
+            (
+                "D",
+                vec!["Tom Mole"],
+                vec!["Historie", "Historie"],
+                "2019 (2.)",
+            ),
+            ("E", vec!["Anna Nová"], vec![], ""),
+        ] {
+            let mut book = sample_new("9780804429573", title);
+            book.authors = authors.into_iter().map(String::from).collect();
+            book.genres = genres.into_iter().map(String::from).collect();
+            book.published_year = Some(year.to_string()).filter(|year| !year.is_empty());
+            db.insert_book(&book).unwrap();
+        }
+        let list = |filters: BookFilters, limit, offset| {
+            let page = db
+                .list_books_page(&filters, BookSort::Title, limit, offset)
+                .unwrap();
+            let titles: String = page.books.iter().map(|book| book.title.as_str()).collect();
+            (titles, page.total, page.facets)
+        };
+        let names = |facets: &[Facet]| {
+            facets
+                .iter()
+                .map(|facet| format!("{} {}", facet.name, facet.count))
+                .collect::<Vec<_>>()
+        };
+
+        // Counts do not depend on the page.
+        let (titles, total, facets) = list(BookFilters::default(), Some(1), 4);
+        assert_eq!((titles.as_str(), total), ("E", 5));
+        assert_eq!(
+            names(&facets.authors),
+            ["Roald Dahl 3", "Tom Mole 2", "Anna Nová 1"]
+        );
+        assert_eq!(facets.genres.len(), 3);
+        assert_eq!(facets.genres[0].count, 2);
+        assert_eq!(facets.genres[2].name, "Romány");
+        assert_eq!(names(&facets.years), ["2019 2", "1982 1", "1970 1"]);
+
+        // The author narrows the genres and years, but not the authors.
+        let by_author = BookFilters {
+            author: Some("dahl"),
+            ..Default::default()
+        };
+        let (titles, total, facets) = list(by_author, Some(2), 2);
+        assert_eq!((titles.as_str(), total), ("C", 3));
+        assert_eq!(facets.authors.len(), 3);
+        assert_eq!(names(&facets.years), ["2019 1", "1982 1", "1970 1"]);
+
+        // A whole name does not match longer ones, such as Novák and Nováková.
+        for (author, author_exact, expected) in [
+            ("tom mol", false, 2),
+            ("tom mol", true, 0),
+            ("TOM MOLE", true, 2),
+        ] {
+            let filters = BookFilters {
+                author: Some(author),
+                author_exact,
+                ..Default::default()
+            };
+            assert_eq!(list(filters, None, 0).1, expected, "{author}");
+        }
+
+        let by_genre = BookFilters {
+            genre: Some("PRO DĚTI"),
+            ..Default::default()
+        };
+        assert_eq!(list(by_genre, None, 0).0, "AB");
+        let by_year = BookFilters {
+            year_min: Some(1982),
+            year_max: Some(2019),
+            ..Default::default()
+        };
+        assert_eq!(list(by_year, None, 0).0, "BCD");
+        assert_eq!(list(by_year, None, 9).0, "");
+    }
+
     fn sample_new(isbn: &str, title: &str) -> NewBook {
         NewBook {
             isbn13: isbn.into(),
@@ -1407,32 +1689,24 @@ mod tests {
         let ids: Vec<i64> = all.iter().map(|book| book.id).collect();
         assert_eq!(ids, [b.id, c.id, a.id]);
 
-        let (first_page, total) = db
-            .list_books_page(None, None, BookSort::Newest, Some(2), 0)
-            .unwrap();
+        let (first_page, total) = page(&db, None, BookSort::Newest, Some(2), 0);
         assert_eq!(total, 3);
         assert_eq!(
             first_page.iter().map(|book| book.id).collect::<Vec<_>>(),
             [b.id, c.id]
         );
-        let (second_page, total) = db
-            .list_books_page(None, None, BookSort::Newest, Some(2), 2)
-            .unwrap();
+        let (second_page, total) = page(&db, None, BookSort::Newest, Some(2), 2);
         assert_eq!(total, 3);
         assert_eq!(
             second_page.iter().map(|book| book.id).collect::<Vec<_>>(),
             [a.id]
         );
-        let (filtered_page, filtered_total) = db
-            .list_books_page(Some("fox"), None, BookSort::Newest, Some(1), 0)
-            .unwrap();
+        let (filtered_page, filtered_total) = page(&db, Some("fox"), BookSort::Newest, Some(1), 0);
         assert_eq!(filtered_total, 1);
         assert_eq!(filtered_page[0].id, b.id);
 
         // Sorting works independently of filtering and pagination.
-        let (by_title, total) = db
-            .list_books_page(None, None, BookSort::Title, None, 0)
-            .unwrap();
+        let (by_title, total) = page(&db, None, BookSort::Title, None, 0);
         assert_eq!(total, 3);
         assert_eq!(
             by_title
@@ -1441,9 +1715,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Fantastic Mr. Fox", "No Shelf", "Tajný život kníh"]
         );
-        let (by_author, _) = db
-            .list_books_page(None, None, BookSort::Author, None, 0)
-            .unwrap();
+        let (by_author, _) = page(&db, None, BookSort::Author, None, 0);
         assert_eq!(
             by_author
                 .iter()
@@ -1461,9 +1733,7 @@ mod tests {
         db.insert_book(&older).unwrap();
         db.insert_book(&newer).unwrap();
         db.insert_book(&undated).unwrap();
-        let (by_year, _) = db
-            .list_books_page(None, None, BookSort::Year, None, 0)
-            .unwrap();
+        let (by_year, _) = page(&db, None, BookSort::Year, None, 0);
         assert_eq!(
             by_year
                 .iter()

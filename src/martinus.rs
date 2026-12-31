@@ -12,7 +12,7 @@ use scraper::{Html, Selector};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
-use crate::isbn::normalize_to_isbn13;
+use crate::isbn::is_same_isbn;
 use crate::lookup::{LookupError, LookupMetadata};
 use crate::parser::{
     JSON_LD, MAX_DESCRIPTION_CHARS, MAX_GENRES, clean_text, description_block_text, element_text,
@@ -193,8 +193,7 @@ fn parse_book_page(
         return Ok(None);
     };
     // Older books are listed under their ISBN-10.
-    let page_isbn = text(book, "isbn").and_then(|isbn| normalize_to_isbn13(&isbn).ok());
-    if page_isbn.as_deref() != Some(isbn13) {
+    if !text(book, "isbn").is_some_and(|isbn| is_same_isbn(&isbn, isbn13)) {
         return Ok(None);
     }
     let title = text(book, "name").ok_or_else(|| failed("the book has no title"))?;
@@ -322,6 +321,8 @@ mod tests {
         let isbn10 = BOOK_HTML.replace(r#""isbn": "9788055147079""#, r#""isbn": "8089246214""#);
         assert!(parse(&isbn10, "9788089246212").unwrap().is_some());
         assert!(parse(&isbn10, ISBN).unwrap().is_none());
+        let shortened = BOOK_HTML.replace(r#""isbn": "978"#, r#""isbn": ""#);
+        assert!(parse(&shortened, ISBN).unwrap().is_some());
         let game = BOOK_HTML.replace(r#""isbn": "9788055147079", "#, "");
         assert!(parse(&game, ISBN).unwrap().is_none());
         assert!(parse("<h1>Just a moment...</h1>", ISBN).is_err());

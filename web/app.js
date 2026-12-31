@@ -3,6 +3,15 @@
 const UNASSIGNED_FILTER = "__unassigned__";
 const COVER_PLACEHOLDER = '<div class="book-cover cover-placeholder" aria-hidden="true">📖</div>';
 
+const MIN_PAGE_SIZE = 24;
+const MAX_PAGE_SIZE = 100; // API limit
+
+// How many filter values the sidebar shows before "Show more". Authors have no such button:
+// the box above them finds the rest.
+const AUTHORS_SHOWN = 8;
+const GENRES_SHOWN = 10;
+const YEARS_SHOWN = 12;
+
 const SOURCE_NAMES = { databazeknih: "Databáze knih", martinus: "Martinus", openlibrary: "Open Library" };
 
 /** "library+martinus" -> "Library catalogue, Martinus" */
@@ -16,7 +25,7 @@ const state = {
     books: [],
     totalBooks: 0,
     page: 1,
-    pageSize: 24,
+    pageSize: MIN_PAGE_SIZE, // grows to fill the last row, see fitPageSize()
     sort: "newest",
     requestToken: 0,
     bookId: null, // book shown on the detail page; null in the library
@@ -24,9 +33,13 @@ const state = {
     libraryScroll: 0,
     selectedLocation: "",
     facetAuthor: "",
+    facetAuthorExact: false, // picked from the list, not typed
     facetGenre: "",
     facetYearMin: "",
     facetYearMax: "",
+    facets: { authors: [], genres: [], years: [] },
+    allGenres: false,
+    allYears: false,
     preview: null,
     manualMode: false,
     lookupToken: 0,
@@ -162,43 +175,21 @@ async function closeAddDialog() {
     resetAddCardState();
 }
 
-function matchesFacets(book) {
-    if (state.facetAuthor) {
-        const target = state.facetAuthor.toLowerCase();
-        const authors = Array.isArray(book.authors) ? book.authors : [];
-        if (!authors.some((a) => String(a).toLowerCase().includes(target))) {
-            return false;
-        }
-    }
-    if (state.facetGenre) {
-        const target = state.facetGenre.toLowerCase();
-        const genres = Array.isArray(book.genres) ? book.genres : [];
-        if (!genres.some((g) => String(g).toLowerCase() === target)) {
-            return false;
-        }
-    }
-    const yearNum = Number.parseInt(String(book.publishedYear || ""), 10);
-    if (state.facetYearMin) {
-        const minNum = Number.parseInt(state.facetYearMin, 10);
-        if (Number.isFinite(minNum) && (!Number.isFinite(yearNum) || yearNum < minNum)) {
-            return false;
-        }
-    }
-    if (state.facetYearMax) {
-        const maxNum = Number.parseInt(state.facetYearMax, 10);
-        if (Number.isFinite(maxNum) && (!Number.isFinite(yearNum) || yearNum > maxNum)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 async function loadBooks() {
     const requestToken = ++state.requestToken;
     const params = new URLSearchParams();
     const q = $("searchInput").value.trim();
     if (q) params.set("q", q);
     if (state.selectedLocation) params.set("location", state.selectedLocation);
+    if (state.facetAuthor) {
+        params.set("author", state.facetAuthor);
+        if (state.facetAuthorExact) params.set("authorExact", "true");
+    }
+    if (state.facetGenre) params.set("genre", state.facetGenre);
+    const yearMin = Number.parseInt(state.facetYearMin, 10);
+    const yearMax = Number.parseInt(state.facetYearMax, 10);
+    if (Number.isFinite(yearMin)) params.set("yearMin", String(yearMin));
+    if (Number.isFinite(yearMax)) params.set("yearMax", String(yearMax));
     params.set("sort", state.sort);
     params.set("limit", String(state.pageSize));
     params.set("offset", String((state.page - 1) * state.pageSize));
@@ -236,20 +227,18 @@ async function loadBooks() {
 
         state.books = books;
         state.totalBooks = total;
-        const filteredBooks = books.filter(matchesFacets);
+        state.facets = data.facets || { authors: [], genres: [], years: [] };
 
         showLibraryStatus("");
         renderLocationControls();
         renderBulkLocations();
         renderFilterPills();
         renderFacetPills();
-        renderBooks(filteredBooks);
+        renderBooks(books);
         renderPagination(total);
-        $("bookCount").textContent = total
-            ? `(${filteredBooks.length === total ? total : `${filteredBooks.length}/${total}`})`
-            : "";
+        $("bookCount").textContent = total ? `(${total})` : "";
         const empty = $("emptyLibrary");
-        empty.hidden = filteredBooks.length > 0;
+        empty.hidden = books.length > 0;
         empty.textContent =
             q ||
             state.selectedLocation ||
@@ -291,124 +280,97 @@ function renderFilterPills() {
 /* -----------------------------------------------------------------
    FACET RENDERING
    ----------------------------------------------------------------- */
-function renderFacetPills() {
-    const authorSet = new Set();
-    const genreSet = new Set();
-    const yearSet = new Set();
-
-    state.books.forEach((b) => {
-        if (Array.isArray(b.authors)) {
-            b.authors.forEach((a) => {
-                const clean = String(a).trim();
-                if (clean) authorSet.add(clean);
-            });
-        }
-        if (Array.isArray(b.genres)) {
-            b.genres.forEach((g) => {
-                const clean = String(g).trim();
-                if (clean) genreSet.add(clean);
-            });
-        }
-        if (b.publishedYear) {
-            yearSet.add(String(b.publishedYear).trim());
-        }
-    });
-
-    const authorPillsEl = $("authorPills");
-    if (authorPillsEl) {
-        authorPillsEl.innerHTML = "";
-        Array.from(authorSet)
-            .sort()
-            .forEach((name) => {
-                const pill = document.createElement("button");
-                pill.type = "button";
-                pill.className = `pill${state.facetAuthor === name ? " active" : ""}`;
-                pill.textContent = name;
-                pill.addEventListener("click", () => {
-                    state.facetAuthor = state.facetAuthor === name ? "" : name;
-                    if ($("facetAuthor")) $("facetAuthor").value = state.facetAuthor;
-                    loadBooks();
-                });
-                authorPillsEl.appendChild(pill);
-            });
+/** Buttons for the first `limit` values. The selected one is always there, so it can be cleared. */
+function renderFacet(container, facets, limit, selected, onToggle) {
+    const isSelected = (facet) => facet.name.toLowerCase() === selected.toLowerCase();
+    const shown = facets.slice(0, limit);
+    if (selected && !shown.some(isSelected)) {
+        shown.push(facets.find(isSelected) || { name: selected, count: 0 });
     }
-
-    const genrePillsEl = $("genrePills");
-    if (genrePillsEl) {
-        genrePillsEl.innerHTML = "";
-        Array.from(genreSet)
-            .sort()
-            .forEach((name) => {
-                const pill = document.createElement("button");
-                pill.type = "button";
-                pill.className = `pill${state.facetGenre === name ? " active" : ""}`;
-                pill.textContent = name;
-                pill.addEventListener("click", () => {
-                    state.facetGenre = state.facetGenre === name ? "" : name;
-                    loadBooks();
-                });
-                genrePillsEl.appendChild(pill);
-            });
-    }
-
-    const years = Array.from(yearSet).sort((a, b) => Number(b) - Number(a));
-    const yearPillsEl = $("yearPills");
-    if (yearPillsEl) {
-        yearPillsEl.innerHTML = "";
-        years.forEach((y) => {
+    container.replaceChildren(
+        ...shown.map((facet) => {
+            const active = isSelected(facet);
             const pill = document.createElement("button");
             pill.type = "button";
-            const active = state.facetYearMin === y && state.facetYearMax === y;
             pill.className = `pill${active ? " active" : ""}`;
-            pill.textContent = y;
+            pill.setAttribute("aria-pressed", String(active));
+            const count = document.createElement("span");
+            count.className = "pill-count";
+            count.textContent = facet.count;
+            pill.append(facet.name, " ", count);
             pill.addEventListener("click", () => {
-                if (active) {
-                    state.facetYearMin = "";
-                    state.facetYearMax = "";
-                } else {
-                    state.facetYearMin = y;
-                    state.facetYearMax = y;
-                }
-                if ($("facetYearMin")) $("facetYearMin").value = state.facetYearMin;
-                if ($("facetYearMax")) $("facetYearMax").value = state.facetYearMax;
-                loadBooks();
+                onToggle(active ? "" : facet.name);
+                filtersChanged();
             });
-            yearPillsEl.appendChild(pill);
-        });
-    }
+            return pill;
+        }),
+    );
+}
+
+function renderFacetToggle(button, count, limit, expanded) {
+    button.hidden = count <= limit;
+    button.textContent = expanded ? t("facets.showLess") : t("facets.showMore");
+    button.setAttribute("aria-expanded", String(expanded));
+}
+
+function renderFacetPills() {
+    const { authors, genres, years } = state.facets;
+
+    // While a name is being typed, offer the authors it matches.
+    const typed = state.facetAuthor.toLowerCase();
+    const picked = state.facetAuthorExact ? state.facetAuthor : "";
+    const offered = picked ? authors : authors.filter((facet) => facet.name.toLowerCase().includes(typed));
+    renderFacet($("authorPills"), offered, AUTHORS_SHOWN, picked, (name) => {
+        state.facetAuthor = name;
+        state.facetAuthorExact = Boolean(name);
+        $("facetAuthor").value = name;
+    });
+
+    renderFacet($("genrePills"), genres, state.allGenres ? Infinity : GENRES_SHOWN, state.facetGenre, (name) => {
+        state.facetGenre = name;
+    });
+    renderFacetToggle($("moreGenresBtn"), genres.length, GENRES_SHOWN, state.allGenres);
+
+    const year = state.facetYearMin === state.facetYearMax ? state.facetYearMin : "";
+    renderFacet($("yearPills"), years, state.allYears ? Infinity : YEARS_SHOWN, year, (name) => {
+        state.facetYearMin = name;
+        state.facetYearMax = name;
+        $("facetYearMin").value = name;
+        $("facetYearMax").value = name;
+    });
+    renderFacetToggle($("moreYearsBtn"), years.length, YEARS_SHOWN, state.allYears);
+}
+
+function filtersChanged() {
+    state.page = 1;
+    loadBooks();
 }
 
 function initFacets() {
-    if ($("facetAuthor")) {
-        $("facetAuthor").addEventListener("input", () => {
-            state.facetAuthor = $("facetAuthor").value.trim();
-            loadBooks();
+    for (const id of ["facetAuthor", "facetYearMin", "facetYearMax"]) {
+        $(id).addEventListener("input", () => {
+            state[id] = $(id).value.trim();
+            if (id === "facetAuthor") state.facetAuthorExact = false;
+            filtersChanged();
         });
     }
-    if ($("facetYearMin")) {
-        $("facetYearMin").addEventListener("input", () => {
-            state.facetYearMin = $("facetYearMin").value.trim();
-            loadBooks();
-        });
-    }
-    if ($("facetYearMax")) {
-        $("facetYearMax").addEventListener("input", () => {
-            state.facetYearMax = $("facetYearMax").value.trim();
-            loadBooks();
-        });
-    }
-    if ($("resetFacetsBtn")) {
-        $("resetFacetsBtn").addEventListener("click", () => {
-            state.facetAuthor = "";
-            state.facetGenre = "";
-            state.facetYearMin = "";
-            state.facetYearMax = "";
-            if ($("facetAuthor")) $("facetAuthor").value = "";
-            if ($("facetYearMin")) $("facetYearMin").value = "";
-            if ($("facetYearMax")) $("facetYearMax").value = "";
-            loadBooks();
-        });
-    }
+    $("moreGenresBtn").addEventListener("click", () => {
+        state.allGenres = !state.allGenres;
+        renderFacetPills();
+    });
+    $("moreYearsBtn").addEventListener("click", () => {
+        state.allYears = !state.allYears;
+        renderFacetPills();
+    });
+    $("resetFacetsBtn").addEventListener("click", () => {
+        state.facetGenre = "";
+        state.facetAuthorExact = false;
+        for (const id of ["facetAuthor", "facetYearMin", "facetYearMax"]) {
+            state[id] = "";
+            $(id).value = "";
+        }
+        filtersChanged();
+    });
 }
 
 /* -----------------------------------------------------------------
@@ -1466,6 +1428,30 @@ async function importCsv(file) {
 /* -----------------------------------------------------------------
    PAGINATION
    ----------------------------------------------------------------- */
+/**
+ * Make a page fill whole rows: the smallest multiple of the current number of columns that is at
+ * least MIN_PAGE_SIZE. Stays near the books shown so far. Returns whether the size changed.
+ */
+function fitPageSize() {
+    const list = $("bookList");
+    if (!list.clientWidth) return false; // hidden behind a book page
+    const columns = getComputedStyle(list).gridTemplateColumns.split(" ").length;
+    const size = Math.min(MAX_PAGE_SIZE, Math.ceil(MIN_PAGE_SIZE / columns) * columns);
+    if (size === state.pageSize) return false;
+    const firstBook = (state.page - 1) * state.pageSize;
+    state.pageSize = size;
+    state.page = Math.floor(firstBook / size) + 1;
+    return true;
+}
+
+function initPageSize() {
+    fitPageSize();
+    // Also runs when the library is shown again after a book page.
+    new ResizeObserver(() => {
+        if (fitPageSize()) loadBooks();
+    }).observe($("bookList"));
+}
+
 function renderPagination(total) {
     const nav = $("pagination");
     const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
@@ -1699,6 +1685,7 @@ function init() {
     translatePage();
     showRoute();
     initFacets();
+    initPageSize();
     initBulk();
     loadBooks();
 }

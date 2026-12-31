@@ -646,6 +646,12 @@ select:focus {
     font-weight: 600;
 }
 
+.pill-count {
+    font-size: 0.74rem;
+    font-weight: 400;
+    opacity: 0.65;
+}
+
 .card-actions {
     display: flex;
     flex-wrap: wrap;

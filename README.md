@@ -55,10 +55,12 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
   dropdown of existing locations. Renaming updates every assigned book, deleting unassigns them.
   Existing free-text book locations are imported automatically on startup, merging case and
   whitespace variants.
-- **Library view** as a cover-forward responsive card grid with pagination (24 books per page),
+- **Library view** as a cover-forward responsive card grid with pagination (at least 24 books per
+  page, rounded up to fill the last row),
   text search over title/authors/ISBN, sorting (newest, title, author, year), location filter pills
   (`All`, `Unassigned`, and each managed location), inline location editing, delete, and UTF-8 CSV
-  export with BOM for Excel.
+  export with BOM for Excel. On wide screens a sidebar filters the whole library by its most
+  represented authors, genres and years.
 - **CSV import** of such an export, also after editing it in a spreadsheet, or of any UTF-8 CSV that
   has at least `isbn13` and `title` columns. Books already in the library are skipped, missing
   locations are created, and rows that cannot be read are listed. Import and export are in the
@@ -198,7 +200,7 @@ All request/response JSON fields use `camelCase`.
 | Endpoint | Description |
 |---|---|
 | `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13 (or takes a publication number such as `75-011-73`; it is then used wherever the API has `isbn13`), fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
-| `GET /api/books?q=<text>&location=<location>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips. |
+| `GET /api/books?q=<text>&location=<location>&author=<text>&genre=<genre>&yearMin=<year>&yearMax=<year>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. `author` matches part of a name (the whole name with `authorExact=true`), `genre` a whole genre. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips, and `facets`: `authors`, `genres` and `years` with their book counts, each ignoring its own filter. |
 | `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. |
 | `GET /api/books/{id}` | One saved book; unknown ids return `404`. |
 | `GET /api/books/unmatched` | `{"books": […]}`: saved books without a `sourceUrl`, i.e. entered by hand, imported without a source, or found only in a library catalogue. |

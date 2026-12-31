@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
-use crate::isbn::normalize_to_isbn13;
+use crate::isbn::is_same_isbn;
 use crate::lookup::LookupMetadata;
 use crate::parser::{MAX_GENRES, clean_text, first_year, normalize_language};
 use crate::z3950::{self, Server};
@@ -119,8 +119,7 @@ impl<'a> MarcRecord<'a> {
         self.all("020")
             .filter_map(|field| subfield(field, 'a'))
             // Old records have the binding after the number: "80-7237-180-0 (brož.)".
-            .filter_map(|isbn| normalize_to_isbn13(isbn.split(' ').next()?).ok())
-            .any(|isbn| isbn == isbn13)
+            .any(|isbn| is_same_isbn(isbn.split(' ').next().unwrap_or_default(), isbn13))
     }
 
     fn metadata(&self, database: &str, isbn13: &str) -> Option<LookupMetadata> {

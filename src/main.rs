@@ -33,8 +33,8 @@ use tokio::io::AsyncWriteExt;
 
 use covers::Covers;
 use db::{
-    BookSort, CreateLocationOutcome, Db, DbError, FieldValue, InsertOutcome, Location, NewBook,
-    RenameLocationOutcome, clean_location_name,
+    BookFilters, BookSort, CreateLocationOutcome, Db, DbError, FieldValue, InsertOutcome, Location,
+    NewBook, RenameLocationOutcome, clean_location_name,
 };
 use import::CsvError;
 use isbn::{IsbnError, normalize_book_number, normalize_to_isbn13};
@@ -338,6 +338,14 @@ fn metadata_updates(found: LookupMetadata) -> Vec<(&'static str, FieldValue)> {
 struct BooksParams {
     q: Option<String>,
     location: Option<String>,
+    author: Option<String>,
+    #[serde(default, rename = "authorExact")]
+    author_exact: bool,
+    genre: Option<String>,
+    #[serde(rename = "yearMin")]
+    year_min: Option<i64>,
+    #[serde(rename = "yearMax")]
+    year_max: Option<i64>,
     sort: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
@@ -349,11 +357,6 @@ async fn api_list_books<L: IsbnLookup>(
     State(app): State<Arc<AppState<L>>>,
     QueryParams(params): QueryParams<BooksParams>,
 ) -> Response {
-    let location = params
-        .location
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
     let limit = match params.limit {
         Some(limit) if !(1..=MAX_BOOKS_PAGE_SIZE).contains(&limit) => {
             return api_error(
@@ -378,19 +381,38 @@ async fn api_list_books<L: IsbnLookup>(
         },
     };
     let offset = params.offset.unwrap_or(0);
-    let (books, total) =
-        match app
-            .db
-            .list_books_page(params.q.as_deref(), location, sort, limit, offset)
-        {
-            Ok(result) => result,
-            Err(error) => return database_error(error),
-        };
+    let filters = BookFilters {
+        query: filled(&params.q),
+        location: filled(&params.location),
+        author: filled(&params.author),
+        author_exact: params.author_exact,
+        genre: filled(&params.genre),
+        year_min: params.year_min,
+        year_max: params.year_max,
+    };
+    let page = match app.db.list_books_page(&filters, sort, limit, offset) {
+        Ok(page) => page,
+        Err(error) => return database_error(error),
+    };
     let locations = match app.db.locations() {
         Ok(locations) => locations,
         Err(error) => return database_error(error),
     };
-    Json(json!({ "books": books, "locations": locations, "total": total })).into_response()
+    Json(json!({
+        "books": page.books,
+        "locations": locations,
+        "total": page.total,
+        "facets": page.facets,
+    }))
+    .into_response()
+}
+
+/// A query parameter without surrounding spaces, unless it is empty.
+fn filled(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1848,6 +1870,35 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json_body(&body)["books"][0]["id"], second_id);
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            "/api/books?author=dahl&genre=&limit=1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let filtered = json_body(&body);
+        assert_eq!(filtered["books"][0]["authors"], json!(["Roald Dahl"]));
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(
+            filtered["facets"]["authors"],
+            json!([{ "name": "Tom Mole", "count": 2 }, { "name": "Roald Dahl", "count": 1 }])
+        );
+
+        let (status, _, body) = request(
+            app.clone(),
+            "GET",
+            "/api/books?author=Tom%20Mole&authorExact=true&yearMin=2023&yearMax=2023",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["total"], 2);
+
+        let (status, _, _) = request(app.clone(), "GET", "/api/books?yearMin=abc", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, _, body) = request(app.clone(), "GET", "/api/books?sort=sideways", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -43,6 +43,16 @@ pub fn normalize_to_isbn13(raw: &str) -> Result<String, IsbnError> {
     }
 }
 
+/// Whether an ISBN given by a metadata source is this one. Some sources shorten an ISBN-13 to ten digits
+/// by just dropping the 978, which leaves an ISBN-10 with a wrong check digit.
+pub fn is_same_isbn(raw: &str, isbn13: &str) -> bool {
+    if let Ok(normalized) = normalize_to_isbn13(raw) {
+        return normalized == isbn13;
+    }
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    digits.len() == 10 && isbn13.strip_prefix("978") == Some(digits.as_str())
+}
+
 /// Canonical form (`75-011-73`) of the number Czechoslovak publishers printed in books before they used
 /// ISBNs: publisher, serial number and year. It has no check digit.
 pub fn normalize_publication_number(raw: &str) -> Option<String> {
@@ -186,6 +196,23 @@ mod tests {
             assert!(normalize_book_number(raw).is_err(), "{raw}");
         }
         assert!(normalize_to_isbn13("75-011-73").is_err());
+    }
+
+    #[test]
+    fn recognises_an_isbn_in_the_forms_that_sources_use() {
+        let isbn = "9788055113616";
+        for same in [isbn, "978-80-551-1361-6", "80-551-1361-0", "8055113616"] {
+            assert!(is_same_isbn(same, isbn), "{same}");
+        }
+        for other in [
+            "",
+            "8055113753",
+            "8055113617",
+            "9788055113753",
+            "80-85927-48-9",
+        ] {
+            assert!(!is_same_isbn(other, isbn), "{other}");
+        }
     }
 
     #[test]

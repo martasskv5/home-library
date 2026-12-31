@@ -20,6 +20,8 @@ const TRANSLATIONS = {
         "facets.from": "From",
         "facets.to": "To",
         "facets.reset": "Reset filters",
+        "facets.showMore": "Show more",
+        "facets.showLess": "Show less",
 
         "library.heading": "Library",
         "library.search": "Search library",
@@ -219,6 +221,8 @@ const TRANSLATIONS = {
         "facets.from": "Od",
         "facets.to": "Do",
         "facets.reset": "Zrušiť filtre",
+        "facets.showMore": "Zobraziť viac",
+        "facets.showLess": "Zobraziť menej",
 
         "library.heading": "Knižnica",
         "library.search": "Hľadať v knižnici",

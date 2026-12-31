@@ -10,6 +10,7 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant as TokioInstant;
 
+use crate::isbn::is_same_isbn;
 use crate::parser::{
     extract_meta_refresh, is_recognized_search_page, parse_book_page, parse_search_links,
 };
@@ -293,7 +294,7 @@ fn book_matches_isbn(book: &BookMetadata, isbn13: &str) -> bool {
     if book.isbn13 == isbn13 || book.publication_number == isbn13 {
         return true;
     }
-    !book.isbn10.is_empty() && crate::isbn::isbn10_to_13(&book.isbn10).as_deref() == Some(isbn13)
+    is_same_isbn(&book.isbn10, isbn13)
 }
 
 fn normalize_isbn(query: &Query) -> String {
