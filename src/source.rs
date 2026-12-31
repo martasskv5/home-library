@@ -46,6 +46,9 @@ pub struct BookMetadata {
     pub description: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cover: String,
+    /// Of books from before ISBNs, e.g. "75-011-73".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub publication_number: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub isbn13: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -246,8 +249,8 @@ impl DatabazeknihSource {
         })
     }
 
-    /// Look up an exact ISBN. The site sometimes redirects an unknown ISBN to an unrelated book,
-    /// so a match is only accepted when the parsed book carries the requested ISBN.
+    /// Look up an exact ISBN or publication number. The site sometimes redirects an unknown ISBN to an unrelated book,
+    /// so a match is only accepted when the parsed book carries the requested number.
     pub async fn lookup_isbn(&self, isbn13: &str) -> Result<Option<BookMetadata>, SourceError> {
         let result = self
             .search(&Query {
@@ -287,7 +290,7 @@ impl DatabazeknihSource {
 }
 
 fn book_matches_isbn(book: &BookMetadata, isbn13: &str) -> bool {
-    if book.isbn13 == isbn13 {
+    if book.isbn13 == isbn13 || book.publication_number == isbn13 {
         return true;
     }
     !book.isbn10.is_empty() && crate::isbn::isbn10_to_13(&book.isbn10).as_deref() == Some(isbn13)

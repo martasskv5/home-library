@@ -17,22 +17,39 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
     the app behind an HTTPS reverse proxy or let it serve HTTPS itself (`TLS_CERT`/`TLS_KEY`).
 - **Manual ISBN entry** beside the scan button. USB/Bluetooth barcode scanners that type digits and
   send `Enter` work directly in the ISBN box.
+- **Older Czech and Slovak books** without an ISBN are entered by the publication number printed in
+  them, such as `75-011-73`. Hyphens are optional, and a thematic group after it (`05`, `13/34`) is
+  ignored. Only databazeknih.cz can be searched by it; each edition has its own number there. For a
+  book without any number, make one up in the same form, e.g. `00-001-00`.
 - **Adding several books at once** into one location (header menu, or the link in *Add book*). Scan
   with a handheld scanner, type, paste, or choose several photos, each with one or more barcodes.
   Scanners that send no `Enter` work too: ISBNs run together are split by their check digits. Books
   are looked up while you scan on. Scanning an ISBN again does not add a copy; set the number of
   copies in the list instead. Books already owned start at 0 copies, and books not found need a title.
-- **Metadata lookup** from [databazeknih.cz](https://www.databazeknih.cz) with the existing scraper:
+- **Library catalogues** over Z39.50, one query per ISBN: by default the
+  [union catalogue of Czech libraries](https://www.caslin.cz). Title, authors, publisher, year, language
+  and pages come from there when it has the book. Catalogues have no covers, and few recent Slovak
+  books, so the sites below are always asked too, for the rest or for everything. A server that fails
+  is skipped for 10 minutes and never blocks a lookup. More servers can be added, see
+  [Library servers](#library-servers).
+- **Book sites**, first [databazeknih.cz](https://www.databazeknih.cz) with the existing scraper:
   clean browser headers (only the single `state=Czech%20Republic` cookie), `maxConcurrency: 1`,
   `>= 1500 ms` spacing between outbound requests, HTTP and `<meta http-equiv="refresh">` redirect
   handling, and strict ISBN matching (the site sometimes redirects an unknown ISBN to an unrelated
   book).
-- **Open Library fallback** only when databazeknih.cz has a real no-match for a non-Czech/Slovak
-  ISBN (not in the `978-80` group). Network failures, timeouts, throttling and blocked HTML are
-  never treated as "not found" — they answer `502`/`429` with a clear error message in the UI.
+- **Martinus fallback**: when databazeknih.cz has a real no-match, [martinus.sk](https://www.martinus.sk)
+  is searched and its first result opened. It is used only if that page carries exactly the requested
+  ISBN. Requests are spaced by 1500 ms here too.
+- **Open Library fallback** when neither has a non-Czech/Slovak ISBN (not in the `978-80` group).
+  Network failures, timeouts, throttling and blocked HTML are never treated as "not found" — they
+  answer `502`/`429` with a clear error message in the UI.
 - **Preview, duplicate check and one-tap save.** The preview shows cover, title, subtitle, authors,
   publisher, year, rating, pages, language, description and ISBN, and reports how many copies of
   that ISBN are already owned.
+- **Looking up incomplete books again.** *Look up incomplete books* in the header menu goes through all
+  books entered by hand or found only in a library catalogue (so without a cover), and the page of
+  such a book has a button for just that one. Found details replace the typed ones; the location and
+  details the sources lack stay.
 - **Managed locations** so shelves/rooms are chosen from a list instead of typed freely. Add,
   rename, and delete locations in **Manage locations**; book forms and inline editors use a
   dropdown of existing locations. Renaming updates every assigned book, deleting unassigns them.
@@ -155,8 +172,24 @@ Environment variables:
 | `DATABASE_PATH` | `/data/books.db` | SQLite database file, used when `DATABASE_URL` is unset; parent directories are created |
 | `COVERS_DIR` | `covers` beside `DATABASE_PATH`, so `/data/covers` | Directory for saved cover images; created if missing |
 | `TLS_CERT`, `TLS_KEY` | unset | PEM certificate and private key; when both are set the app serves HTTPS instead of HTTP |
+| `Z3950_SERVERS` | `aleph.nkp.cz:9991/SKC-UTF` | Library servers as `host:port/database`, comma-separated, asked in this order; `none` turns them off |
 | `DATABAZEKNIH_SITE` | `https://www.databazeknih.cz` | Override for tests/local fixtures |
+| `MARTINUS_SITE` | `https://www.martinus.sk` | Override for tests/local fixtures |
 | `OPENLIBRARY_SITE` | `https://openlibrary.org` | Override for tests/local fixtures |
+
+### Library servers
+
+A server must be able to send MARC 21 records in UTF-8. The Slovak National Library, which would cover
+Slovak books best, had its services switched off at the end of 2026. Its address used to be
+`z3950.snk.sk`, port `1111`, database `Default`; this is **not verified**. To try it once it is back, put
+it first:
+
+```bash
+Z3950_SERVERS=z3950.snk.sk:1111/Default,aleph.nkp.cz:9991/SKC-UTF
+```
+
+If the log says that the server failed, or Slovak books still show no *Library catalogue* among their
+sources, the address, database or encoding has changed.
 
 ## JSON API
 
@@ -164,10 +197,12 @@ All request/response JSON fields use `camelCase`.
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13, fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
+| `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13 (or takes a publication number such as `75-011-73`; it is then used wherever the API has `isbn13`), fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
 | `GET /api/books?q=<text>&location=<location>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips. |
 | `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. |
 | `GET /api/books/{id}` | One saved book; unknown ids return `404`. |
+| `GET /api/books/unmatched` | `{"books": […]}`: saved books without a `sourceUrl`, i.e. entered by hand, imported without a source, or found only in a library catalogue. |
+| `POST /api/books/{id}/lookup` | Looks the book's ISBN up again, saves what was found and returns the updated book. Fields the source lacks and `location` are kept. Errors are those of `/api/lookup`; the book is then unchanged. |
 | `GET /api/books/{id}/cover` | The saved cover image. Redirects (`307`) to `coverUrl` while it is not saved yet; `404` with `code: "cover_not_found"` if the book has none. |
 | `PATCH /api/books/{id}` | Updates `location` (existing managed location name or `null` to clear) and/or editable metadata: `title`, `subtitle`, `authors`, `publisher`, `publishedYear`, `language`, `pages`, `rating`, `genres`, `description`, `coverUrl`, `sourceId`, `sourceUrl`. Returns the updated book. |
 | `DELETE /api/books/{id}` | Deletes a copy (`204`); unknown ids return `404`. |
@@ -198,7 +233,7 @@ All request/response JSON fields use `camelCase`.
   "coverUrl": "https://www.databazeknih.cz/…",
   "sourceId": "528635",
   "sourceUrl": "https://www.databazeknih.cz/prehled-knihy/…-528635",
-  "source": "databazeknih",
+  "source": "library+databazeknih",
   "alreadyOwnedCount": 0
 }
 ```
@@ -207,7 +242,7 @@ Error semantics:
 
 - `400` — invalid ISBN or request body, invalid pagination limit or sort value, invalid location
   name, or assignment to a location that has not been created (`code: "invalid_location"`).
-- `404` — both metadata paths returned a real no-match (`code: "isbn_not_found"`). Only this case
+- `404` — all metadata sources asked returned a real no-match (`code: "isbn_not_found"`). Only this case
   enables the UI's manual-save fallback.
 - `409` — duplicate ISBN needs confirmation (`duplicate_isbn`) or a location name already exists
   (`duplicate_location`).
@@ -283,7 +318,7 @@ The `books` table stores one row per physical copy:
 | Column | Type | Notes |
 |---|---|---|
 | `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | |
-| `isbn13` | `TEXT NOT NULL` | Digits only, indexed but not unique (copies allowed after confirmation) |
+| `isbn13` | `TEXT NOT NULL` | 13 digits, or a publication number like `75-011-73`; indexed but not unique (copies allowed after confirmation) |
 | `source_id` | `TEXT` | e.g. `528635` from Databáze knih |
 | `title` | `TEXT NOT NULL` | |
 | `subtitle` | `TEXT` | |
@@ -323,7 +358,9 @@ The test suite covers:
   `/prehled-knihy/tajny-zivot-knih-preco-knihy-znamenaju-viac-nez-slova-528635` page, metadata
   extraction and false-positive rejection.
 - HTTP/meta-refresh redirects, request pacing, upstream `429`/`403` handling, exact-ISBN matching
-  and Open Library fallback gating.
+  and the order and gating of the Martinus and Open Library fallbacks.
+- Z39.50 encoding and MARC records with recorded responses (`testdata/z3950-*.ber`).
+- Martinus search results and book pages from trimmed real ones (`testdata/martinus-*.html`).
 - Database CRUD, duplicate ISBN copies, text/location/unassigned filtering, sorting, pagination
   totals and slices, CSV export with BOM and escaping, ISBN validation/conversion, and all JSON
   API error/status mappings.

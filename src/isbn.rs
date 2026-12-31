@@ -1,4 +1,19 @@
-//! ISBN-10 / ISBN-13 cleaning, validation and conversion.
+//! ISBN-10 / ISBN-13 cleaning, validation and conversion, and the numbers of older books.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Czechoslovak publication number, e.g. "75-011-73", sometimes followed by a thematic group such as
+/// "05" or "13/34".
+static PUBLICATION_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    let hyphen = r"[\s\-\u{2010}-\u{2014}\u{2212}]*";
+    let group = r"(?:\s+[0-9]{1,2}(?:/[0-9]{1,2})?)?";
+    Regex::new(&format!(
+        r"^\s*([0-9]{{2}}){hyphen}([0-9]{{3}}){hyphen}([0-9]{{2}}){group}\s*$"
+    ))
+    .unwrap()
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsbnError;
@@ -26,6 +41,18 @@ pub fn normalize_to_isbn13(raw: &str) -> Result<String, IsbnError> {
         13 if is_valid_isbn13(&cleaned) => Ok(cleaned),
         _ => Err(IsbnError),
     }
+}
+
+/// Canonical form (`75-011-73`) of the number Czechoslovak publishers printed in books before they used
+/// ISBNs: publisher, serial number and year. It has no check digit.
+pub fn normalize_publication_number(raw: &str) -> Option<String> {
+    let parts = PUBLICATION_NUMBER.captures(raw)?;
+    Some(format!("{}-{}-{}", &parts[1], &parts[2], &parts[3]))
+}
+
+/// What identifies a book in the catalog: an ISBN-13, or the publication number of an older book.
+pub fn normalize_book_number(raw: &str) -> Result<String, IsbnError> {
+    normalize_to_isbn13(raw).or_else(|error| normalize_publication_number(raw).ok_or(error))
 }
 
 fn is_hyphen(ch: char) -> bool {
@@ -130,6 +157,35 @@ mod tests {
         assert_eq!(normalize_to_isbn13("978805518937A"), Err(IsbnError));
         assert_eq!(normalize_to_isbn13("0-8044-2957-9"), Err(IsbnError));
         assert_eq!(normalize_to_isbn13("1234567890123"), Err(IsbnError));
+    }
+
+    #[test]
+    fn accepts_publication_numbers_of_older_books() {
+        for raw in [
+            "75-011-73",
+            "7501173",
+            " 75 011 73 ",
+            "75\u{2013}011\u{2013}73 05",
+            "75-011-73 13/34",
+        ] {
+            assert_eq!(normalize_book_number(raw).unwrap(), "75-011-73", "{raw}");
+        }
+        assert_eq!(
+            normalize_book_number("80-85927-48-9").unwrap(),
+            "9788085927481"
+        );
+        for raw in [
+            "",
+            "75-011-7",
+            "75-011-731",
+            "750-11-73",
+            "75-011-73 1234",
+            "80-85927-48-8",
+            "x75-011-73",
+        ] {
+            assert!(normalize_book_number(raw).is_err(), "{raw}");
+        }
+        assert!(normalize_to_isbn13("75-011-73").is_err());
     }
 
     #[test]

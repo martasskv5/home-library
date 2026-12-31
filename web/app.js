@@ -3,6 +3,14 @@
 const UNASSIGNED_FILTER = "__unassigned__";
 const COVER_PLACEHOLDER = '<div class="book-cover cover-placeholder" aria-hidden="true">📖</div>';
 
+const SOURCE_NAMES = { databazeknih: "Databáze knih", martinus: "Martinus", openlibrary: "Open Library" };
+
+/** "library+martinus" -> "Library catalogue, Martinus" */
+function sourceNames(source) {
+    const name = (key) => (key === "library" ? t("book.libraryCatalogue") : SOURCE_NAMES[key] || key);
+    return String(source || "").split("+").map(name).join(", ");
+}
+
 const state = {
     locations: [],
     books: [],
@@ -57,6 +65,15 @@ function safeHttpUrl(raw) {
         // Invalid URL; ignore it.
     }
     return "";
+}
+
+/** Books from before ISBNs have a publication number, which is stored with hyphens. */
+function numberLabel(number) {
+    return String(number).includes("-") ? t("book.publicationNumber") : "ISBN";
+}
+
+function numberText(number) {
+    return `${numberLabel(number)} ${number}`;
 }
 
 async function readJson(response) {
@@ -482,7 +499,7 @@ function renderBooks(books) {
         .map((book) => {
             const authors = Array.isArray(book.authors) ? book.authors.join(", ") : String(book.authors || "");
             const meta = [book.publishedYear, book.publisher].filter(Boolean).join(" · ");
-            const metaLine = [meta, `ISBN ${book.isbn13}`].filter(Boolean).join(" · ");
+            const metaLine = [meta, numberText(book.isbn13)].filter(Boolean).join(" · ");
             return `<article class="book-item" data-book-id="${book.id}">
         <a class="book-cover-link" href="/books/${book.id}" data-book-link="${book.id}" tabindex="-1" aria-hidden="true">${coverHtml(book)}</a>
         <div class="book-main">
@@ -582,7 +599,7 @@ function renderBookDetail(book) {
         [t("book.pages"), book.pages],
         [t("book.language"), book.language && languageName(book.language)],
         [t("book.rating"), book.rating === null ? null : `${book.rating.toLocaleString(language)} / 5`],
-        ["ISBN", book.isbn13],
+        [numberLabel(book.isbn13), book.isbn13],
         [t("book.added"), Number.isNaN(added.getTime()) ? null : added.toLocaleDateString(language)],
     ].filter(([, value]) => value);
     const sourceUrl = safeHttpUrl(book.sourceUrl);
@@ -609,6 +626,7 @@ function renderBookDetail(book) {
             <label class="field"><span>${escapeHtml(t("locations.location"))}</span>
               <select data-location-input="${book.id}">${locationOptionsHtml(book.location)}</select>
             </label>
+            ${book.sourceUrl ? "" : `<button type="button" class="btn btn-secondary" data-look-up-again="${book.id}">${escapeHtml(t("book.lookUpAgain"))}</button>`}
             <button type="button" class="btn btn-danger" data-delete="${book.id}">${escapeHtml(t("book.delete"))}</button>
           </div>
         </div>
@@ -658,6 +676,7 @@ function populatePreview(book) {
     $("previewRating").textContent = book.rating !== undefined && book.rating !== null ? book.rating : "—";
     $("previewPages").textContent = book.pages !== undefined && book.pages !== null ? book.pages : "—";
     $("previewLanguage").textContent = book.language ? languageName(book.language) : "—";
+    $("previewIsbnLabel").textContent = numberLabel(book.isbn13);
     $("previewIsbn").textContent = book.isbn13 || "—";
 
     const ownedCount = Number(book.alreadyOwnedCount || 0);
@@ -674,8 +693,7 @@ function populatePreview(book) {
 
     const sourceEl = $("previewSource");
     sourceEl.textContent = "";
-    const sourceName = book.source === "openlibrary" ? "Open Library" : "Databáze knih";
-    sourceEl.append(t("book.metadataFrom", { source: sourceName }));
+    sourceEl.append(t("book.metadataFrom", { source: sourceNames(book.source) }));
     const sourceUrl = safeHttpUrl(book.sourceUrl);
     if (sourceUrl) {
         const link = document.createElement("a");
@@ -1275,6 +1293,125 @@ async function deleteLocation(id) {
 }
 
 /* -----------------------------------------------------------------
+   LOOKING UP MANUAL ENTRIES AGAIN
+   ----------------------------------------------------------------- */
+// Items: { book, status: waiting|loading|found|missing|failed, note }
+const again = { items: [], running: false, updated: 0 };
+
+/** Look up a saved book again; the server saves what it finds. */
+async function lookUpSavedBook(id) {
+    const response = await fetch(`/api/books/${id}/lookup`, { method: "POST" });
+    return { response, data: await readJson(response) };
+}
+
+async function lookUpOpenBook(button) {
+    const id = state.bookId;
+    button.disabled = true;
+    showBookStatus(t("bulk.loading"), "info");
+    try {
+        const { response, data } = await lookUpSavedBook(id);
+        if (response.ok) {
+            showToast(t("book.updated", data), "success");
+            await refresh();
+        } else if (state.bookId === id) {
+            showBookStatus(apiError(response, data, "add.lookupFailed"), response.status === 404 ? "warn" : "error");
+        }
+    } catch (_) {
+        if (state.bookId === id) showBookStatus(t("common.unreachable"), "error");
+    } finally {
+        button.disabled = false;
+    }
+}
+
+function showAgainStatus(message, kind) {
+    const el = $("againStatus");
+    el.hidden = !message;
+    el.textContent = message;
+    el.className = `status bulk-status status-${kind || "info"}`;
+}
+
+function renderAgain() {
+    $("againList").innerHTML = again.items
+        .map(({ book, status, note }) => {
+            const details = [book.authors.join(", "), numberText(book.isbn13)].filter(Boolean).join(" · ");
+            const noteClass = { found: " bulk-note-success", failed: " bulk-note-error" }[status] || "";
+            return `<li class="again-item">
+        <p class="bulk-title">${escapeHtml(book.title)}</p>
+        <p class="bulk-details">${escapeHtml(details)}</p>
+        ${note ? `<p class="bulk-note${noteClass}">${escapeHtml(note)}</p>` : ""}
+      </li>`;
+        })
+        .join("");
+    const left = again.items.filter(({ status }) => status === "waiting" || status === "loading").length;
+    $("againPending").textContent = again.running && left ? tn("bulk.pending", left) : "";
+    $("againStartBtn").disabled = again.running || again.items.every(({ status }) => status === "found");
+}
+
+async function openAgainDialog() {
+    $("againDialog").showModal();
+    if (again.running) return; // closing the dialog does not stop the lookups
+    again.items = [];
+    renderAgain();
+    showAgainStatus(t("book.loading"), "info");
+    try {
+        const response = await fetch("/api/books/unmatched");
+        const data = await readJson(response);
+        if (!response.ok) {
+            showAgainStatus(apiError(response, data, "library.loadFailed"), "error");
+            return;
+        }
+        again.items = data.books.map((book) => ({ book, status: "waiting", note: "" }));
+        showAgainStatus(again.items.length ? "" : t("again.none"), "success");
+        renderAgain();
+    } catch (_) {
+        showAgainStatus(t("common.unreachable"), "error");
+    }
+}
+
+async function runAgain() {
+    if (again.running) return;
+    again.running = true;
+    again.updated = 0;
+    showAgainStatus("");
+    for (const item of again.items) {
+        if (item.status !== "found") Object.assign(item, { status: "waiting", note: "" });
+    }
+    for (;;) {
+        const item = again.items.find(({ status }) => status === "waiting");
+        if (!item) break;
+        const pause = await lookUpAgainItem(item);
+        renderAgain();
+        if (pause) await new Promise((resolve) => window.setTimeout(resolve, pause * 1000));
+    }
+    again.running = false;
+    renderAgain();
+    showAgainStatus(tn("again.done", again.updated), again.updated ? "success" : "info");
+    if (again.updated) await refresh();
+}
+
+/** Returns the seconds to wait before the next lookup. */
+async function lookUpAgainItem(item) {
+    Object.assign(item, { status: "loading", note: t("bulk.loading") });
+    renderAgain();
+    try {
+        const { response, data } = await lookUpSavedBook(item.book.id);
+        if (response.ok) {
+            again.updated += 1;
+            Object.assign(item, { status: "found", note: t("again.found", data) });
+        } else if (data.code === "isbn_not_found") {
+            Object.assign(item, { status: "missing", note: t("again.missing") });
+        } else {
+            const note = apiError(response, data, "add.lookupFailed");
+            Object.assign(item, { status: response.status === 429 ? "waiting" : "failed", note });
+            if (response.status === 429) return Math.min(Number(response.headers.get("Retry-After")) || 60, 300);
+        }
+    } catch (_) {
+        Object.assign(item, { status: "failed", note: t("common.unreachable") });
+    }
+    return 0;
+}
+
+/* -----------------------------------------------------------------
    CSV IMPORT
    ----------------------------------------------------------------- */
 function showImportStatus(message, kind) {
@@ -1504,6 +1641,8 @@ function init() {
             if (input) updateBookLocation(Number(input.dataset.locationInput), input.value);
         });
         container.addEventListener("click", (event) => {
+            const againButton = event.target.closest("[data-look-up-again]");
+            if (againButton) lookUpOpenBook(againButton);
             const deleteButton = event.target.closest("[data-delete]");
             if (!deleteButton || !window.confirm(t("book.confirmDelete"))) return;
             deleteBook(Number(deleteButton.dataset.delete));
@@ -1530,6 +1669,13 @@ function init() {
         if (event.key !== "Escape" || !menu.open) return;
         menu.open = false;
         menu.querySelector("summary").focus();
+    });
+
+    $("lookUpAgainBtn").addEventListener("click", openAgainDialog);
+    $("againStartBtn").addEventListener("click", runAgain);
+    $("closeAgainBtn").addEventListener("click", () => $("againDialog").close());
+    $("againDialog").addEventListener("click", (event) => {
+        if (event.target === $("againDialog")) $("againDialog").close();
     });
 
     $("importBtn").addEventListener("click", openImportDialog);

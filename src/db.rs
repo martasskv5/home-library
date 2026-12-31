@@ -16,6 +16,8 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 
+use crate::isbn::normalize_book_number;
+
 pub const UNASSIGNED_FILTER: &str = "__unassigned__";
 pub const MAX_LOCATION_NAME_LEN: usize = 80;
 
@@ -126,7 +128,7 @@ pub struct Book {
     pub created_at: String,
 }
 
-/// A validated record ready to insert. `isbn13` must already be a 13-digit ISBN.
+/// A validated record ready to insert. `isbn13` must come from `normalize_book_number`.
 #[derive(Debug, Clone, Default)]
 pub struct NewBook {
     pub isbn13: String,
@@ -588,6 +590,25 @@ impl Db {
         })
     }
 
+    /// Books not found on any book site, newest first: entered by hand, or with library data only,
+    /// which has no cover.
+    pub fn unmatched_books(&self) -> DbResult<Vec<Book>> {
+        self.with_tx(|tx| {
+            tx.query(
+                &format!(
+                    "SELECT {BOOK_COLUMNS} FROM books
+                     WHERE source_url IS NULL
+                     ORDER BY {}",
+                    BookSort::Newest.order_by(tx.dialect())
+                ),
+                &[],
+            )?
+            .iter()
+            .map(book_from_row)
+            .collect()
+        })
+    }
+
     /// Newest-first list, optionally filtered by full-text search over title, authors and ISBN,
     /// and/or an exact (case-insensitive) location. `location = "__unassigned__"` selects books
     /// without a location.
@@ -610,6 +631,9 @@ impl Db {
         let mut values: Vec<FieldValue> = Vec::new();
 
         if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+            // Find a complete number however it is written.
+            let number = normalize_book_number(query);
+            let query = number.as_deref().unwrap_or(query);
             values.push(FieldValue::Text(format!("%{}%", escape_like(query))));
             let n = values.len();
             clauses.push(format!(

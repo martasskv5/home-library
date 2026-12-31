@@ -65,13 +65,17 @@ const TRANSLATIONS = {
         "book.description": "Description",
         "book.noDescription": "No description available.",
         "book.viewSource": "view source",
+        "book.libraryCatalogue": "Library catalogue",
+        "book.publicationNumber": "Publication no.",
+        "book.lookUpAgain": "Look up again",
+        "book.updated": "Details of “{title}” updated.",
         "book.metadataFrom": "Metadata from {source}",
 
         "add.heading": "Add a book",
-        "add.hint": "Scan the ISBN barcode on the back of the book, or type the ISBN-10 / ISBN-13 below.",
+        "add.hint": "Scan the ISBN barcode on the back of the book, or type the ISBN below. Older Czech and Slovak books have a number such as 75-011-73 instead.",
         "add.scan": "Scan barcode",
         "add.scanTitle": "Scan barcode by camera or upload a barcode image",
-        "add.isbnPlaceholder": "ISBN-10 or ISBN-13",
+        "add.isbnPlaceholder": "ISBN or e.g. 75-011-73",
         "add.lookUp": "Look up",
         "add.scannerHint": "Hold the barcode inside the frame. It is read automatically.",
         "add.stopCamera": "Stop camera",
@@ -162,6 +166,16 @@ const TRANSLATIONS = {
         "bulk.saved.other": "{count} books saved.",
         "bulk.someFailed": "Some books could not be saved; they are still in the list.",
 
+        "again.heading": "Look up incomplete books",
+        "again.hint":
+            "These books were typed in by hand, or found only in a library catalogue, which has no covers. Looking them up again fills in the details and cover of those found now. Found details replace what was typed in; the location stays.",
+        "again.start": "Look up all",
+        "again.found": "Found: {title}",
+        "again.missing": "Not found.",
+        "again.none": "No book needs looking up again.",
+        "again.done.one": "{count} book updated.",
+        "again.done.other": "{count} books updated.",
+
         "import.heading": "Import books from CSV",
         "import.hint":
             "Use a file exported from this app, or any CSV in UTF-8 whose first row names the columns. Only isbn13 and title are required. Separate multiple authors or genres with semicolons.",
@@ -250,13 +264,17 @@ const TRANSLATIONS = {
         "book.description": "Popis",
         "book.noDescription": "Popis nie je k dispozícii.",
         "book.viewSource": "zobraziť zdroj",
+        "book.libraryCatalogue": "Katalóg knižníc",
+        "book.publicationNumber": "Publikačné č.",
+        "book.lookUpAgain": "Vyhľadať znova",
+        "book.updated": "Údaje knihy „{title}“ boli doplnené.",
         "book.metadataFrom": "Zdroj údajov: {source}",
 
         "add.heading": "Pridať knihu",
-        "add.hint": "Naskenujte čiarový kód ISBN na zadnej strane knihy alebo nižšie zadajte ISBN-10 / ISBN-13.",
+        "add.hint": "Naskenujte čiarový kód ISBN na zadnej strane knihy alebo nižšie zadajte ISBN. Staršie české a slovenské knihy majú namiesto neho číslo ako 75-011-73.",
         "add.scan": "Skenovať kód",
         "add.scanTitle": "Naskenovať čiarový kód fotoaparátom alebo nahrať jeho fotografiu",
-        "add.isbnPlaceholder": "ISBN-10 alebo ISBN-13",
+        "add.isbnPlaceholder": "ISBN alebo napr. 75-011-73",
         "add.lookUp": "Vyhľadať",
         "add.scannerHint": "Držte čiarový kód v rámčeku. Načíta sa automaticky.",
         "add.stopCamera": "Vypnúť kameru",
@@ -355,6 +373,17 @@ const TRANSLATIONS = {
         "bulk.saved.other": "Uložených {count} kníh.",
         "bulk.someFailed": "Niektoré knihy sa nepodarilo uložiť, ostali v zozname.",
 
+        "again.heading": "Vyhľadať neúplné knihy",
+        "again.hint":
+            "Tieto knihy boli zadané ručne alebo sa našli len v katalógu knižníc, ktorý nemá obálky. Novým vyhľadaním sa doplnia údaje a obálky tých, ktoré sa teraz nájdu. Nájdené údaje nahradia ručne zadané, umiestnenie ostane.",
+        "again.start": "Vyhľadať všetky",
+        "again.found": "Nájdená: {title}",
+        "again.missing": "Nenašla sa.",
+        "again.none": "Žiadnu knihu netreba znova vyhľadať.",
+        "again.done.one": "Doplnená {count} kniha.",
+        "again.done.few": "Doplnené {count} knihy.",
+        "again.done.other": "Doplnených {count} kníh.",
+
         "import.heading": "Importovať knihy z CSV",
         "import.hint":
             "Použite súbor exportovaný z tejto aplikácie alebo akékoľvek CSV v kódovaní UTF-8, ktoré má v prvom riadku názvy stĺpcov. Povinné sú len isbn13 a title. Viacerých autorov alebo žánre oddeľte bodkočiarkou.",
@@ -388,8 +417,9 @@ const TRANSLATIONS = {
 // The API answers in English with a stable `code`; other languages translate the code.
 const API_ERRORS = {
     sk: {
-        invalid_isbn: "Neplatné ISBN. Skontrolujte číslice a skúste to znova (ISBN-10 alebo ISBN-13).",
-        lookup_failed: "Údaje o knihe sa nepodarilo získať z Databázy knih ani z Open Library. Skúste to znova.",
+        invalid_isbn: "Neplatné ISBN. Skontrolujte číslice a skúste to znova (ISBN-10, ISBN-13 alebo číslo staršej knihy ako 75-011-73).",
+        lookup_failed: "Údaje o knihe sa nepodarilo získať z Databázy knih, Martinusu ani z Open Library. Skúste to znova.",
+        isbn_not_found: "Kniha s týmto ISBN sa v zdrojoch nenašla.",
         rate_limited: "Zdroj údajov dočasne obmedzil počet požiadaviek. Chvíľu počkajte a skúste to znova.",
         invalid_location: "Také umiestnenie nie je v zozname alebo má neplatný názov.",
         duplicate_location: "Umiestnenie s týmto názvom už existuje.",

@@ -4,11 +4,14 @@ mod covers;
 mod db;
 mod import;
 mod isbn;
+mod library;
 mod lookup;
+mod martinus;
 mod openlibrary;
 mod parser;
 mod source;
 mod web;
+mod z3950;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -34,12 +37,12 @@ use db::{
     RenameLocationOutcome, clean_location_name,
 };
 use import::CsvError;
-use isbn::{IsbnError, normalize_to_isbn13};
+use isbn::{IsbnError, normalize_book_number, normalize_to_isbn13};
 use lookup::{IsbnLookup, LookupError, LookupMetadata, MetadataService};
 use source::SITE;
 
 const DEFAULT_DATABASE_PATH: &str = "/data/books.db";
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(17);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Clone)]
 struct AppState<L: IsbnLookup> {
@@ -55,6 +58,12 @@ async fn main() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(8080);
     let site = env_value("DATABAZEKNIH_SITE").unwrap_or_else(|| SITE.to_string());
+    let library_servers =
+        env_value("Z3950_SERVERS").unwrap_or_else(|| library::DEFAULT_SERVERS.to_string());
+    let library_servers = library::LibraryClient::parse_servers(&library_servers)
+        .unwrap_or_else(|error| fail(format!("Z3950_SERVERS: {error}")));
+    let martinus_site =
+        env_value("MARTINUS_SITE").unwrap_or_else(|| martinus::MARTINUS_SITE.to_string());
     let openlibrary_site =
         env_value("OPENLIBRARY_SITE").unwrap_or_else(|| openlibrary::OPEN_LIBRARY_SITE.to_string());
 
@@ -75,7 +84,8 @@ async fn main() {
     };
     let covers = Covers::new(covers_dir());
     tokio::spawn(covers.clone().run(db.clone()));
-    let app = routes(db, MetadataService::new(&site, &openlibrary_site), covers);
+    let lookup = MetadataService::new(library_servers, &site, &martinus_site, &openlibrary_site);
+    let app = routes(db, lookup, covers);
 
     let tls = match (env_value("TLS_CERT"), env_value("TLS_KEY")) {
         (Some(cert), Some(key)) => {
@@ -156,6 +166,8 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L, covers: Covers) -> Router {
                 .patch(api_patch_book::<L>)
                 .delete(api_delete_book::<L>),
         )
+        .route("/api/books/unmatched", get(api_unmatched_books::<L>))
+        .route("/api/books/{id}/lookup", post(api_lookup_book::<L>))
         .route("/api/books/{id}/cover", get(api_book_cover::<L>))
         .route(
             "/api/locations",
@@ -208,62 +220,118 @@ async fn api_lookup<L: IsbnLookup>(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_isbn",
-            "Missing ISBN. Enter an ISBN-10 or ISBN-13.",
+            "Missing ISBN. Enter an ISBN, or the number of an older book such as 75-011-73.",
         );
     };
-    let isbn13 = match normalize_to_isbn13(&raw_isbn) {
+    let isbn13 = match normalize_book_number(&raw_isbn) {
         Ok(isbn13) => isbn13,
         Err(_) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_isbn",
-                "Invalid ISBN. Check the digits and try again (ISBN-10 or ISBN-13).",
+                "Invalid ISBN. Check the digits and try again (ISBN-10, ISBN-13, or the number of an older book such as 75-011-73).",
             );
         }
     };
 
-    let result = match tokio::time::timeout(LOOKUP_TIMEOUT, app.lookup.lookup_isbn(&isbn13)).await {
-        Ok(result) => result,
-        Err(_) => {
-            return api_error(
-                StatusCode::BAD_GATEWAY,
-                "lookup_failed",
-                "Metadata lookup timed out. The metadata sites may be slow or unreachable; please try again.",
-            );
-        }
+    let metadata = match find_metadata(app.lookup.as_ref(), &isbn13).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
     };
+    match app.db.count_by_isbn(&isbn13) {
+        Ok(already_owned_count) => Json(LookupResponse {
+            metadata,
+            already_owned_count,
+        })
+        .into_response(),
+        Err(error) => database_error(error),
+    }
+}
 
+/// Ask the metadata sources; everything but a match is an error response.
+async fn find_metadata(lookup: &impl IsbnLookup, isbn13: &str) -> Result<LookupMetadata, Response> {
+    let Ok(result) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup.lookup_isbn(isbn13)).await else {
+        return Err(api_error(
+            StatusCode::BAD_GATEWAY,
+            "lookup_failed",
+            "Metadata lookup timed out. The metadata sites may be slow or unreachable; please try again.",
+        ));
+    };
     match result {
-        Ok(Some(metadata)) => {
-            let already_owned_count = match app.db.count_by_isbn(&isbn13) {
-                Ok(count) => count,
-                Err(error) => return database_error(error),
-            };
-            Json(LookupResponse {
-                metadata,
-                already_owned_count,
-            })
-            .into_response()
-        }
-        Ok(None) => api_error(
+        Ok(Some(metadata)) => Ok(metadata),
+        Ok(None) => Err(api_error(
             StatusCode::NOT_FOUND,
             "isbn_not_found",
-            "No metadata was found for this ISBN in Databáze knih or Open Library. You can add the book manually.",
-        ),
+            "No metadata was found for this ISBN in the library catalogues, Databáze knih, Martinus or Open Library.",
+        )),
         Err(LookupError::RateLimited {
             retry_after_seconds,
-        }) => rate_limit_error(retry_after_seconds),
+        }) => Err(rate_limit_error(retry_after_seconds)),
         Err(LookupError::Failed(detail)) => {
             eprintln!("[home-library] metadata lookup failed: {detail}");
-            api_error(
+            Err(api_error(
                 StatusCode::BAD_GATEWAY,
                 "lookup_failed",
                 &format!(
-                    "Could not fetch metadata from Databáze knih or Open Library; the request failed or the site returned an unexpected page. Please try again. ({detail})"
+                    "Could not fetch metadata from Databáze knih, Martinus or Open Library; the request failed or the site returned an unexpected page. Please try again. ({detail})"
                 ),
-            )
+            ))
         }
     }
+}
+
+async fn api_unmatched_books<L: IsbnLookup>(State(app): State<Arc<AppState<L>>>) -> Response {
+    match app.db.unmatched_books() {
+        Ok(books) => Json(json!({ "books": books })).into_response(),
+        Err(error) => database_error(error),
+    }
+}
+
+/// Look a saved book up again and replace its metadata with what was found.
+async fn api_lookup_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let book = match app.db.get_book(id) {
+        Ok(Some(book)) => book,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => return database_error(error),
+    };
+    match find_metadata(app.lookup.as_ref(), &book.isbn13).await {
+        Ok(metadata) => save_updates(&app, id, &metadata_updates(metadata)).await,
+        Err(response) => response,
+    }
+}
+
+/// Only what the source has; the other columns keep what the user entered.
+fn metadata_updates(found: LookupMetadata) -> Vec<(&'static str, FieldValue)> {
+    let list = |values: Vec<String>| {
+        (!values.is_empty()).then(|| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+    };
+    let texts = [
+        ("title", Some(found.title)),
+        ("subtitle", found.subtitle),
+        ("authors", list(found.authors)),
+        ("publisher", found.publisher),
+        ("published_year", found.published_year),
+        ("language", found.language),
+        ("genres", list(found.genres)),
+        ("description", found.description),
+        ("cover_url", found.cover_url),
+        ("source_id", found.source_id),
+        ("source_url", found.source_url),
+    ];
+    let mut updates: Vec<_> = texts
+        .into_iter()
+        .filter_map(|(column, value)| Some((column, FieldValue::Text(value?))))
+        .collect();
+    if let Some(pages) = found.pages {
+        updates.push(("pages", FieldValue::Integer(pages.into())));
+    }
+    if let Some(rating) = found.rating {
+        updates.push(("rating", FieldValue::Real(rating)));
+    }
+    updates
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -462,8 +530,8 @@ fn validate_new_book(request: NewBookRequest) -> Result<NewBook, String> {
     let raw_isbn = request
         .isbn13
         .ok_or_else(|| "isbn13 is required".to_string())?;
-    let isbn13 = normalize_to_isbn13(&raw_isbn)
-        .map_err(|_| "Invalid ISBN. Use a valid ISBN-10 or ISBN-13.".to_string())?;
+    let isbn13 = normalize_book_number(&raw_isbn)
+        .map_err(|_| "Invalid ISBN. Use a valid ISBN-10 or ISBN-13, or the number of an older book such as 75-011-73.".to_string())?;
     let title = clean_required(request.title, "title is required")?;
     if let Some(rating) = request.rating {
         if !rating.is_finite() || !(0.0..=5.0).contains(&rating) {
@@ -580,7 +648,15 @@ async fn api_patch_book<L: IsbnLookup>(
         }
     }
 
-    match app.db.update_book(id, &updates) {
+    save_updates(&app, id, &updates).await
+}
+
+async fn save_updates<L: IsbnLookup>(
+    app: &AppState<L>,
+    id: i64,
+    updates: &[(&str, FieldValue)],
+) -> Response {
+    match app.db.update_book(id, updates) {
         Ok(Some(book)) => {
             if updates.iter().any(|(column, _)| *column == "cover_url") {
                 let current = book.cover_url.as_deref().and_then(covers::http_url);
@@ -1320,6 +1396,98 @@ mod tests {
         large.resize(3 << 20, b'x');
         let (status, _) = import(&app, "text/csv", large).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn looks_manually_entered_books_up_again() {
+        let db = Db::open_in_memory().unwrap();
+        let app_with = |response| routes(db.clone(), FakeLookup { response });
+        let manual = |title: &str| NewBook {
+            isbn13: "9788055189376".into(),
+            title: title.into(),
+            publisher: Some("Môj vydavateľ".into()),
+            location: Some("Kuchyňa".into()),
+            ..NewBook::default()
+        };
+        let id = db.insert_book(&manual("Tajny zivot knih")).unwrap().id;
+        let matched = NewBook {
+            source_url: Some("https://example.test/1".into()),
+            ..manual("Nájdená")
+        };
+        db.insert_book(&matched).unwrap();
+
+        let unmatched = async || {
+            let app = app_with(FakeResponse::NotFound);
+            let (status, _, body) = request(app, "GET", "/api/books/unmatched", None).await;
+            assert_eq!(status, StatusCode::OK);
+            let books = json_body(&body)["books"].take();
+            let books: Vec<db::Book> = serde_json::from_value(books).unwrap();
+            books.iter().map(|book| book.id).collect::<Vec<_>>()
+        };
+        assert_eq!(unmatched().await, [id]);
+
+        // Nothing changes unless the book is found.
+        let uri = format!("/api/books/{id}/lookup");
+        let before = db.get_book(id).unwrap();
+        for (response, expected) in [
+            (FakeResponse::NotFound, StatusCode::NOT_FOUND),
+            (FakeResponse::Failed, StatusCode::BAD_GATEWAY),
+            (FakeResponse::RateLimited, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let (status, _, _) = request(app_with(response), "POST", &uri, None).await;
+            assert_eq!(status, expected);
+        }
+        assert_eq!(db.get_book(id).unwrap(), before);
+
+        let found = LookupMetadata {
+            publisher: None,
+            ..sample_metadata()
+        };
+        let app = app_with(FakeResponse::Book(found.clone()));
+        let (status, _, body) = request(app.clone(), "POST", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let book: db::Book = serde_json::from_slice(&body).unwrap();
+        assert_eq!(book.title, found.title);
+        assert_eq!(book.authors, found.authors);
+        assert_eq!(book.genres, found.genres);
+        assert_eq!(book.pages, found.pages);
+        assert_eq!(book.rating, found.rating);
+        assert_eq!(book.cover_url, found.cover_url);
+        assert_eq!(book.source_url, found.source_url);
+        // Not known to the source, or not metadata.
+        assert_eq!(book.publisher.as_deref(), Some("Môj vydavateľ"));
+        assert_eq!(book.location.as_deref(), Some("Kuchyňa"));
+        assert_eq!(book.created_at, before.unwrap().created_at);
+        assert!(unmatched().await.is_empty());
+
+        let (status, _, _) = request(app, "POST", "/api/books/99/lookup", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn older_books_are_kept_under_their_publication_number() {
+        let db = Db::open_in_memory().unwrap();
+        let response = FakeResponse::NotFound;
+        let app = routes(db.clone(), FakeLookup { response });
+        let book = json!({ "isbn13": "7501173", "title": "Nekonečná noc" });
+        let (status, _, body) = request(app.clone(), "POST", "/api/books", Some(book)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json_body(&body)["isbn13"], "75-011-73");
+        let copy = json!({ "isbn13": "75-011-73 05", "title": "Nekonečná noc" });
+        let (status, _, _) = request(app.clone(), "POST", "/api/books", Some(copy)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        for query in ["75-011-73", "7501173", "011-73"] {
+            assert_eq!(
+                db.list_books(Some(query), None).unwrap().len(),
+                1,
+                "{query}"
+            );
+        }
+
+        let (_, _, csv) = request(app, "GET", "/api/export.csv", None).await;
+        let (books, errors) = import::parse_books(&csv).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(books[0].isbn13, "75-011-73");
     }
 
     #[tokio::test]

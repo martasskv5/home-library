@@ -53,6 +53,12 @@
                                 </svg>
                                 <span data-i18n="bulk.heading">Add several books</span>
                             </button>
+                            <button type="button" id="lookUpAgainBtn" class="menu-item">
+                                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path d="M19 12a7 7 0 1 1-2-5l2 2m0-5v5h-5" />
+                                </svg>
+                                <span data-i18n="again.heading">Look up incomplete books</span>
+                            </button>
                             <button type="button" id="importBtn" class="menu-item">
                                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
                                     <path d="M12 15V4m-4 4 4-4 4 4M4 15v4h16v-4" />
@@ -172,7 +178,7 @@
                     <h2 id="addBookHeading" data-i18n="add.heading">Add a book</h2>
                     <button id="closeAddBookBtn" type="button" class="btn btn-small btn-secondary" data-i18n="common.close">Close</button>
                 </div>
-                <p class="hint" data-i18n="add.hint">Scan the ISBN barcode on the back of the book, or type the ISBN-10 / ISBN-13 below.</p>
+                <p class="hint" data-i18n="add.hint">Scan the ISBN barcode on the back of the book, or type the ISBN below. Older Czech and Slovak books have a number such as 75-011-73 instead.</p>
 
                 <div class="scan-controls">
                     <label
@@ -195,7 +201,7 @@
                             autocomplete="off"
                             autocapitalize="characters"
                             spellcheck="false"
-                            placeholder="ISBN-10 or ISBN-13" data-i18n-placeholder="add.isbnPlaceholder"
+                            placeholder="ISBN or e.g. 75-011-73" data-i18n-placeholder="add.isbnPlaceholder"
                             enterkeyhint="search" />
                         <button id="lookupBtn" class="btn btn-secondary" type="submit" data-i18n="add.lookUp">Look up</button>
                     </form>
@@ -248,7 +254,7 @@
                                     <dd id="previewLanguage">—</dd>
                                 </div>
                                 <div>
-                                    <dt>ISBN</dt>
+                                    <dt id="previewIsbnLabel">ISBN</dt>
                                     <dd id="previewIsbn"></dd>
                                 </div>
                             </dl>
@@ -426,6 +432,24 @@
                     <button id="bulkSaveBtn" type="button" class="btn btn-primary"></button>
                     <button id="bulkClearBtn" type="button" class="btn btn-secondary" data-i18n="bulk.clear">Clear list</button>
                     <span id="bulkPending" class="hint"></span>
+                </div>
+            </div>
+        </dialog>
+
+        <dialog id="againDialog" class="modal-dialog modal-wide" aria-labelledby="againHeading">
+            <div class="modal-inner">
+                <div class="modal-header">
+                    <h2 id="againHeading" data-i18n="again.heading">Look up incomplete books</h2>
+                    <button id="closeAgainBtn" type="button" class="btn btn-small btn-secondary" data-i18n="common.close">
+                        Close
+                    </button>
+                </div>
+                <p class="hint" data-i18n="again.hint"></p>
+                <div id="againStatus" class="status bulk-status" role="status" aria-live="polite" hidden></div>
+                <ul id="againList" class="bulk-list"></ul>
+                <div class="bulk-footer">
+                    <button id="againStartBtn" type="button" class="btn btn-primary" data-i18n="again.start">Look up all</button>
+                    <span id="againPending" class="hint"></span>
                 </div>
             </div>
         </dialog>

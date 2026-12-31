@@ -1099,6 +1099,17 @@ dialog[open]::backdrop {
     color: var(--error-ink);
 }
 
+.bulk-note-success {
+    color: var(--success-ink);
+}
+
+.again-item {
+    padding: 0.5rem 0.65rem;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+}
+
 .bulk-manual {
     display: flex;
     flex-wrap: wrap;

@@ -13,6 +13,14 @@ function toIsbn13(raw) {
     return base + isbn13CheckDigit(base);
 }
 
+/** "75 011 73 05" -> "75-011-73", the number of a Czechoslovak book from before ISBNs, otherwise "". */
+function toPublicationNumber(raw) {
+    const hyphen = "[\\s\\-\\u2010-\\u2014\\u2212]*";
+    const pattern = `^\\s*(\\d{2})${hyphen}(\\d{3})${hyphen}(\\d{2})(?:\\s+\\d{1,2}(?:/\\d{1,2})?)?\\s*$`;
+    const match = raw.match(new RegExp(pattern));
+    return match ? match.slice(1).join("-") : "";
+}
+
 function isbn13CheckDigit(digits) {
     let sum = 0;
     for (let index = 0; index < 12; index += 1) sum += Number(digits[index]) * (index % 2 ? 3 : 1);
@@ -53,7 +61,7 @@ function findIsbn13s(run) {
     return { isbns, rest: rest.trim().replace(/ +/g, " ") };
 }
 
-/** All ISBNs in scanned, typed or pasted text; `rest` is what could not be recognised. */
+/** All ISBNs and publication numbers in scanned, typed or pasted text; `rest` is what could not be recognised. */
 function parseIsbns(text) {
     const isbns = [];
     const rest = [];
@@ -61,6 +69,8 @@ function parseIsbns(text) {
         const run = compactIsbn(part);
         const all = splitIsbnRun(run);
         if (all) return all;
+        const number = toPublicationNumber(part);
+        if (number) return [number];
         // The spaces may separate ISBNs rather than the digits of one.
         const words = part.trim().split(/\s+/);
         if (words.length > 1) return words.flatMap(parse);
@@ -227,7 +237,7 @@ function renderBulkItem(item) {
     if (item.status === "missing") notes.push(t("bulk.missing"));
     if (item.owned) notes.push(tn("add.owned", item.owned));
     if (item.error) notes.push(item.error);
-    const details = [(book.authors || []).join(", "), book.publishedYear, `ISBN ${item.isbn}`].filter(Boolean);
+    const details = [(book.authors || []).join(", "), book.publishedYear, numberText(item.isbn)].filter(Boolean);
     const field = (name, label) =>
         `<input type="text" data-bulk-field="${name}" value="${escapeHtml(item[name])}" placeholder="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" autocomplete="off">`;
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use crate::db::{NewBook, clean_location_name};
-use crate::isbn::normalize_to_isbn13;
+use crate::isbn::normalize_book_number;
 
 #[derive(Debug, PartialEq)]
 pub enum CsvError {
@@ -70,7 +70,7 @@ fn parse_row<'a>(
 ) -> Result<NewBook, (&'static str, String)> {
     let text = |column| field(column).map(str::to_string);
     let raw_isbn = field("isbn13").unwrap_or_default();
-    let isbn13 = normalize_to_isbn13(raw_isbn).map_err(|_| ("invalid_isbn", raw_isbn.into()))?;
+    let isbn13 = normalize_book_number(raw_isbn).map_err(|_| ("invalid_isbn", raw_isbn.into()))?;
     let title = text("title").ok_or_else(|| ("missing_title", isbn13.clone()))?;
     let pages = field("pages")
         .map(|raw| match raw.parse() {

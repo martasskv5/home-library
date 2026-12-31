@@ -1,12 +1,17 @@
-//! ISBN metadata lookup: databazeknih.cz first, Open Library for foreign ISBNs without a match.
+//! ISBN metadata lookup. Library catalogues give the bibliographic data; a book site adds the cover,
+//! description and rating, or everything if no library has the book. The sites are asked in turn:
+//! databazeknih.cz, then Martinus, then Open Library for foreign ISBNs.
 
 use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
-use crate::isbn::is_czech_slovak;
+use crate::isbn::{is_czech_slovak, normalize_publication_number};
+use crate::library::LibraryClient;
+use crate::martinus::MartinusClient;
 use crate::openlibrary::OpenLibraryClient;
 use crate::source::{BookMetadata, DatabazeknihSource, SourceError};
+use crate::z3950::Server;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +32,7 @@ pub struct LookupMetadata {
     pub cover_url: Option<String>,
     pub source_id: Option<String>,
     pub source_url: Option<String>,
+    /// Joined by "+" if there are more.
     pub source: String,
 }
 
@@ -57,29 +63,91 @@ pub trait IsbnLookup: Send + Sync + 'static {
 }
 
 pub struct MetadataService {
+    library: LibraryClient,
     databazeknih: DatabazeknihSource,
+    martinus: MartinusClient,
     openlibrary: OpenLibraryClient,
 }
 
 impl MetadataService {
-    pub fn new(site: &str, openlibrary_site: &str) -> Self {
+    pub fn new(
+        library_servers: Vec<Server>,
+        site: &str,
+        martinus_site: &str,
+        openlibrary_site: &str,
+    ) -> Self {
         Self {
+            library: LibraryClient::new(library_servers),
             databazeknih: DatabazeknihSource::new(site),
+            martinus: MartinusClient::new(martinus_site),
             openlibrary: OpenLibraryClient::new(openlibrary_site),
+        }
+    }
+
+    async fn lookup_on_sites(&self, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
+        if let Some(book) = self.databazeknih.lookup_isbn(isbn13).await? {
+            return Ok(Some(from_databazeknih(book, isbn13)));
+        }
+        // The other sources are asked only after a real no-match.
+        let martinus = self.martinus.lookup_isbn(isbn13).await;
+        if matches!(martinus, Ok(Some(_))) || is_czech_slovak(isbn13) {
+            return martinus;
+        }
+        match self.openlibrary.lookup_isbn(isbn13).await? {
+            Some(book) => Ok(Some(book)),
+            // If Martinus failed, it is not known whether the book exists.
+            None => martinus,
         }
     }
 }
 
 impl IsbnLookup for MetadataService {
     async fn lookup_isbn(&self, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
-        if let Some(book) = self.databazeknih.lookup_isbn(isbn13).await? {
-            return Ok(Some(from_databazeknih(book, isbn13)));
+        // Only databazeknih.cz knows the publication numbers of books from before ISBNs.
+        if normalize_publication_number(isbn13).is_some() {
+            let book = self.databazeknih.lookup_isbn(isbn13).await?;
+            return Ok(book.map(|book| from_databazeknih(book, isbn13)));
         }
-        // The fallback is only for foreign ISBNs, and only after a real no-match.
-        if is_czech_slovak(isbn13) {
-            return Ok(None);
+        let (library, site) = tokio::join!(
+            self.library.lookup_isbn(isbn13),
+            self.lookup_on_sites(isbn13)
+        );
+        match (library, site) {
+            (Some(library), Ok(Some(site))) => Ok(Some(merge(library, site))),
+            (Some(library), Ok(None)) => Ok(Some(library)),
+            // Better than nothing. Without a source URL, the book can be looked up again later.
+            (Some(library), Err(error)) => {
+                eprintln!("[home-library] only library data for {isbn13}: {error:?}");
+                Ok(Some(library))
+            }
+            (None, site) => site,
         }
-        self.openlibrary.lookup_isbn(isbn13).await
+    }
+}
+
+/// Bibliographic data from the library, the rest from the site.
+fn merge(library: LookupMetadata, site: LookupMetadata) -> LookupMetadata {
+    LookupMetadata {
+        title: library.title,
+        subtitle: library.subtitle.or(site.subtitle),
+        authors: if library.authors.is_empty() {
+            site.authors
+        } else {
+            library.authors
+        },
+        publisher: library.publisher.or(site.publisher),
+        published_year: library.published_year.or(site.published_year),
+        language: library.language.or(site.language),
+        pages: library.pages.or(site.pages),
+        // Libraries name the form of a book ("anthologies") rather than what readers call a genre.
+        genres: if site.genres.is_empty() {
+            library.genres
+        } else {
+            site.genres
+        },
+        description: site.description.or(library.description),
+        source: format!("{}+{}", library.source, site.source),
+        ..site
     }
 }
 
@@ -152,6 +220,55 @@ mod tests {
             .into_response()
     }
 
+    fn martinus_no_results_page() -> Response {
+        axum::response::Html("<p>Hľadali ste: 9788055189376</p>").into_response()
+    }
+
+    fn martinus_with_book(uri: &str) -> Response {
+        axum::response::Html(if uri.starts_with("/search") {
+            include_str!("../testdata/martinus-search.html")
+        } else {
+            include_str!("../testdata/martinus-book.html")
+        })
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn martinus_is_asked_after_databazeknih_and_before_open_library() {
+        let isbn = "9788055147079";
+        let site = fake_server(|_| no_results_page()).await;
+        let martinus = fake_server(|uri| martinus_with_book(&uri)).await;
+        let service = MetadataService::new(Vec::new(), &site, &martinus, "http://127.0.0.1:1");
+        let book = service.lookup_isbn(isbn).await.unwrap().unwrap();
+        assert_eq!(book.source, "martinus");
+        assert_eq!(book.title, "Mrazené maškrty");
+    }
+
+    #[tokio::test]
+    async fn a_martinus_failure_is_not_a_no_match() {
+        let site = fake_server(|_| no_results_page()).await;
+        let martinus = fake_server(|_| StatusCode::FORBIDDEN.into_response()).await;
+        let ol = fake_server(|uri| {
+            if uri.contains("9780140328721") {
+                openlibrary_response("9780140328721")
+            } else {
+                "{}".into_response()
+            }
+        })
+        .await;
+        let service = MetadataService::new(Vec::new(), &site, &martinus, &ol);
+
+        // Slovak, foreign but unknown to Open Library, and foreign and known to it.
+        let (slovak, unknown, known) = tokio::join!(
+            service.lookup_isbn("9788055147079"),
+            service.lookup_isbn("9780306406157"),
+            service.lookup_isbn("9780140328721"),
+        );
+        assert!(matches!(slovak, Err(LookupError::Failed(_))));
+        assert!(matches!(unknown, Err(LookupError::Failed(_))));
+        assert_eq!(known.unwrap().unwrap().source, "openlibrary");
+    }
+
     fn openlibrary_response(isbn: &str) -> Response {
         (
             StatusCode::OK,
@@ -182,7 +299,8 @@ mod tests {
             }
         })
         .await;
-        let service = MetadataService::new(&site, &ol);
+        let martinus = fake_server(|_| martinus_no_results_page()).await;
+        let service = MetadataService::new(Vec::new(), &site, &martinus, &ol);
 
         let book = service
             .lookup_isbn("9780140328721")
@@ -206,7 +324,8 @@ mod tests {
             openlibrary_response("9788055189376")
         })
         .await;
-        let service = MetadataService::new(&site, &ol);
+        let martinus = fake_server(|_| martinus_no_results_page()).await;
+        let service = MetadataService::new(Vec::new(), &site, &martinus, &ol);
 
         assert!(
             service
@@ -235,13 +354,84 @@ mod tests {
             openlibrary_response("9780140328721")
         })
         .await;
-        let service = MetadataService::new(&site, &ol);
+        let martinus = fake_server(|_| martinus_no_results_page()).await;
+        let service = MetadataService::new(Vec::new(), &site, &martinus, &ol);
 
         assert!(matches!(
             service.lookup_isbn("9780140328721").await,
             Err(LookupError::Failed(_))
         ));
         assert_eq!(ol_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn library_data_is_completed_by_a_site_and_enough_without_one() {
+        use crate::z3950::tests::{HITS, fake_server as fake_library};
+        let isbn = "9788085927481";
+        let martinus = fake_server(|uri| {
+            if uri.starts_with("/search") {
+                return martinus_with_book(&uri);
+            }
+            let page = include_str!("../testdata/martinus-book.html");
+            axum::response::Html(page.replace("9788055147079", "9788085927481")).into_response()
+        })
+        .await;
+        let site = fake_server(|_| no_results_page()).await;
+        let service =
+            MetadataService::new(vec![fake_library(HITS).await], &site, &martinus, "http://x");
+        let book = service.lookup_isbn(isbn).await.unwrap().unwrap();
+        assert_eq!(book.source, "library+martinus");
+        assert_eq!(book.title, "Anglicko-český, česko-anglický slovník");
+        assert_eq!(book.authors, ["Josef Fronek"]);
+        assert_eq!(book.pages, Some(1277));
+        assert_eq!(book.genres, ["Kuchárky", "Podľa úpravy"]);
+        assert!(book.cover_url.is_some() && book.description.is_some());
+        assert!(book.source_url.unwrap().contains("martinus.sk"));
+
+        // Both when no site has the book and when they cannot be reached.
+        let empty = fake_server(|_| martinus_no_results_page()).await;
+        for site in [site.as_str(), "http://127.0.0.1:1"] {
+            let servers = vec![fake_library(HITS).await];
+            let service = MetadataService::new(servers, site, &empty, "http://x");
+            let book = service.lookup_isbn(isbn).await.unwrap().unwrap();
+            assert_eq!(book.source, "library");
+            assert_eq!(book.source_url, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_numbers_are_looked_up_on_databazeknih_only() {
+        let site = fake_server(|uri| {
+            if uri.ends_with("q=9999999") {
+                return no_results_page();
+            }
+            if uri.starts_with("/vyhledavani") {
+                let link = r#"<a href="/prehled-knihy/nekonecna-noc-24495">Nekonečná noc</a>"#;
+                return axum::response::Html(link).into_response();
+            }
+            axum::response::Html(
+                r#"<script type="application/ld+json">{"@type": "Book", "name": "Nekonečná noc",
+                "isbn": "75\u002D011\u002D73", "datePublished": "1973"}</script>
+                <h1 class="oddown_zero">Nekonečná noc</h1>"#,
+            )
+            .into_response()
+        })
+        .await;
+        let unused = "http://127.0.0.1:1";
+        // Separate services, so that their request pacing does not add up.
+        let service = || MetadataService::new(Vec::new(), &site, unused, unused);
+        let (found, unrelated, none) = (service(), service(), service());
+        let (found, unrelated, none) = tokio::join!(
+            found.lookup_isbn("75-011-73"),
+            unrelated.lookup_isbn("75-011-74"),
+            none.lookup_isbn("99-999-99"),
+        );
+        let book = found.unwrap().unwrap();
+        assert_eq!(book.isbn13, "75-011-73");
+        assert_eq!(book.title, "Nekonečná noc");
+        assert_eq!(book.published_year.as_deref(), Some("1973"));
+        assert_eq!(unrelated.unwrap(), None);
+        assert_eq!(none.unwrap(), None);
     }
 
     #[test]

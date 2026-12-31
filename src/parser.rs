@@ -7,13 +7,14 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 
+use crate::isbn::normalize_publication_number;
 use crate::source::BookMetadata;
 
 const SITE: &str = "https://www.databazeknih.cz";
-const MAX_GENRES: usize = 16;
-const MAX_DESCRIPTION_CHARS: usize = 50_000;
+pub(crate) const MAX_GENRES: usize = 16;
+pub(crate) const MAX_DESCRIPTION_CHARS: usize = 50_000;
 
-fn selector(css: &str) -> Selector {
+pub(crate) fn selector(css: &str) -> Selector {
     Selector::parse(css).expect("valid selector")
 }
 
@@ -24,7 +25,7 @@ fn regex(pattern: &str) -> Regex {
 static H1: LazyLock<Selector> = LazyLock::new(|| selector("h1"));
 static H2: LazyLock<Selector> = LazyLock::new(|| selector("h2"));
 static META: LazyLock<Selector> = LazyLock::new(|| selector("meta"));
-static JSON_LD: LazyLock<Selector> =
+pub(crate) static JSON_LD: LazyLock<Selector> =
     LazyLock::new(|| selector(r#"script[type="application/ld+json"]"#));
 static CANONICAL: LazyLock<Selector> = LazyLock::new(|| selector(r#"link[rel="canonical"]"#));
 static BOOK_H1: LazyLock<Selector> = LazyLock::new(|| selector(".bookRightDiv h1, h1.oddown_zero"));
@@ -192,6 +193,11 @@ pub fn parse_book_page(html: &str, page_url: &str) -> Option<BookMetadata> {
         .or_else(|| extract_book_id_attr(html))?;
 
     let (isbn13, isbn10) = extract_isbns(&doc, &ld, html);
+    let publication_number = ld
+        .isbns
+        .iter()
+        .find_map(|number| normalize_publication_number(number))
+        .unwrap_or_default();
     let authors = if !ld.authors.is_empty() {
         ld.authors.clone()
     } else {
@@ -227,6 +233,7 @@ pub fn parse_book_page(html: &str, page_url: &str) -> Option<BookMetadata> {
         published_year,
         description,
         cover,
+        publication_number,
         isbn13,
         isbn10,
         genres,
@@ -357,7 +364,7 @@ fn extract_published_year(doc: &Html, ld: &JsonLd, html: &str) -> Option<String>
     None
 }
 
-fn first_year(text: &str) -> Option<String> {
+pub(crate) fn first_year(text: &str) -> Option<String> {
     for captures in YEAR.captures_iter(text) {
         let value = captures.get(1)?.as_str();
         if valid_year(value).is_some() {
@@ -395,21 +402,21 @@ fn extract_language(doc: &Html, ld: &JsonLd, publisher: &str) -> String {
     String::new()
 }
 
-fn normalize_language(raw: &str) -> Option<String> {
+pub(crate) fn normalize_language(raw: &str) -> Option<String> {
     let value = raw.trim().to_lowercase();
     if value.is_empty() {
         return None;
     }
     let code = match value.as_str() {
-        "sk" | "slk" | "slovak" | "slovenčina" | "slovenština" | "slovakian" => "sk",
+        "sk" | "slk" | "slo" | "slovak" | "slovenčina" | "slovenština" | "slovakian" => "sk",
         "cs" | "ces" | "cze" | "czech" | "čeština" | "cestina" => "cs",
         "en" | "eng" | "english" | "angličtina" => "en",
-        "de" | "deu" | "ger" | "german" | "němčina" | "nemcina" => "de",
-        "fr" | "fra" | "fre" | "french" | "francouzština" => "fr",
-        "pl" | "pol" | "polish" | "polština" => "pl",
-        "hu" | "hun" | "hungarian" | "maďarština" => "hu",
-        "it" | "ita" | "italian" | "italština" => "it",
-        "es" | "spa" | "spanish" | "španělština" => "es",
+        "de" | "deu" | "ger" | "german" | "němčina" | "nemčina" | "nemcina" => "de",
+        "fr" | "fra" | "fre" | "french" | "francouzština" | "francúzština" => "fr",
+        "pl" | "pol" | "polish" | "polština" | "poľština" => "pl",
+        "hu" | "hun" | "hungarian" | "maďarština" | "maďarčina" => "hu",
+        "it" | "ita" | "italian" | "italština" | "taliančina" => "it",
+        "es" | "spa" | "spanish" | "španělština" | "španielčina" => "es",
         other if other.len() == 2 && other.chars().all(|c| c.is_ascii_alphabetic()) => {
             return Some(other.to_string());
         }
@@ -543,7 +550,7 @@ fn extract_description(doc: &Html) -> Option<String> {
 }
 
 /// Text of the description paragraph, skipping the "... celý text" UI toggle.
-fn description_block_text(root: ElementRef<'_>) -> String {
+pub(crate) fn description_block_text(root: ElementRef<'_>) -> String {
     fn walk(el: ElementRef<'_>, out: &mut String) {
         for child in el.children() {
             if let Some(text) = child.value().as_text() {
@@ -574,7 +581,7 @@ fn description_block_text(root: ElementRef<'_>) -> String {
     raw
 }
 
-fn paragraphs(raw: &str) -> String {
+pub(crate) fn paragraphs(raw: &str) -> String {
     let mut out = String::new();
     let mut blank = false;
     for line in raw.split('\n') {
@@ -606,7 +613,7 @@ fn strip_toggle_suffix(text: &str) -> String {
     value
 }
 
-fn truncate_chars(value: String, max: usize) -> String {
+pub(crate) fn truncate_chars(value: String, max: usize) -> String {
     if value.chars().count() <= max {
         value
     } else {
@@ -614,7 +621,7 @@ fn truncate_chars(value: String, max: usize) -> String {
     }
 }
 
-fn element_text(el: ElementRef<'_>) -> String {
+pub(crate) fn element_text(el: ElementRef<'_>) -> String {
     clean_text(&el.text().collect::<String>())
 }
 
@@ -629,12 +636,12 @@ fn unique_texts(values: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn clean_text(value: &str) -> String {
+pub(crate) fn clean_text(value: &str) -> String {
     let without_bom = value.replace('\u{feff}', " ");
     WHITESPACE.replace_all(&without_bom, " ").trim().to_string()
 }
 
-fn parse_decimal(raw: &str) -> Option<f64> {
+pub(crate) fn parse_decimal(raw: &str) -> Option<f64> {
     let cleaned: String = raw
         .chars()
         .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
@@ -786,7 +793,7 @@ fn parse_json_ld(doc: &Html) -> JsonLd {
     fields
 }
 
-fn find_book_node(value: &Value) -> Option<&serde_json::Map<String, Value>> {
+pub(crate) fn find_book_node(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     match value {
         Value::Array(items) => items.iter().find_map(find_book_node),
         Value::Object(node) => {
@@ -825,7 +832,7 @@ fn collect_strings(value: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-fn named_values(value: Option<&Value>) -> Vec<String> {
+pub(crate) fn named_values(value: Option<&Value>) -> Vec<String> {
     fn one(value: &Value) -> String {
         match value {
             Value::String(s) => clean_text(s),
