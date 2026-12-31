@@ -2144,8 +2144,7 @@ mod tests {
             },
         );
 
-        // Upload a small garbage file: zbarimg (if present) won't find a barcode,
-        // and if zbarimg is absent the command fails either way → 422.
+        // Upload a small garbage file, in which zbarimg (required) finds no barcode.
         let (status, _, body) = multipart_request(app.clone(), "not-a-real-image.jpg").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(json_body(&body)["code"], "no_barcode");
