@@ -6,14 +6,16 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, RETRY_AFTER, USER_AGENT};
 use scraper::{Html, Selector};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
-use crate::isbn::is_same_isbn;
+use crate::isbn::isbn13_from_source;
 use crate::lookup::{LookupError, LookupMetadata};
+use crate::matching::Candidate;
 use crate::parser::{
     JSON_LD, MAX_DESCRIPTION_CHARS, MAX_GENRES, clean_text, description_block_text, element_text,
     find_book_node, first_year, named_values, normalize_language, paragraphs, parse_decimal,
@@ -36,6 +38,16 @@ const USER_AGENT_VALUE: &str = concat!(
 
 static RESULT_LINK: LazyLock<Selector> =
     LazyLock::new(|| selector(".listing__item a.mj-product__link[href]"));
+static RESULT: LazyLock<Selector> = LazyLock::new(|| selector(".listing__item"));
+static RESULT_TITLE: LazyLock<Selector> =
+    LazyLock::new(|| selector(".listing__item__title a[href]"));
+static RESULT_SUBTITLE: LazyLock<Selector> =
+    LazyLock::new(|| selector(".listing__item__title > span"));
+static RESULT_AUTHOR: LazyLock<Selector> = LazyLock::new(|| selector("a[href^='/authors/']"));
+static RESULT_COVER: LazyLock<Selector> = LazyLock::new(|| selector(".product-cover img[title]"));
+/// The end of "Kniha: Mrazené maškrty (Doro Van Zandt). Ikar, 2016"
+static RESULT_EDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\. ([^.]+), ([0-9]{4})$").unwrap());
 static DESCRIPTION: LazyLock<Selector> = LazyLock::new(|| selector("#description .cms-article"));
 static DETAIL: LazyLock<Selector> = LazyLock::new(|| selector("#details dl"));
 static DETAIL_NAME: LazyLock<Selector> = LazyLock::new(|| selector("dt"));
@@ -74,29 +86,53 @@ impl MartinusClient {
     }
 
     async fn search(&self, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
-        let base =
-            reqwest::Url::parse(&self.base).map_err(|_| failed("the site URL is not valid"))?;
-        let mut search_url = base
-            .join("/search")
-            .map_err(|_| failed("the site URL is not valid"))?;
-        search_url.query_pairs_mut().append_pair("q", isbn13);
-
-        let page = self
-            .get(search_url)
-            .await?
-            .ok_or_else(|| failed("the search page answered 404"))?;
+        let page = self.search_page(isbn13).await?;
         let Some(path) = first_result(&page)? else {
             return Ok(None);
         };
-        let book_url = base
-            .join(&path)
+        let book = self.book(&path).await?;
+        Ok(book.filter(|book| book.isbn13 == isbn13))
+    }
+
+    /// The first page of results for a title, in the site's order. It includes unrelated books.
+    pub async fn search_title(&self, title: &str) -> Result<Vec<Candidate>, LookupError> {
+        let page = self.search_page(title).await?;
+        parse_results(&page, &self.site()?)
+    }
+
+    /// The book at this address or path, or `None` if there is none or it is something else.
+    pub async fn book(&self, address: &str) -> Result<Option<LookupMetadata>, LookupError> {
+        let site = self.site()?;
+        let url = site
+            .join(address)
             .ok()
-            .filter(|url| url.origin() == base.origin())
-            .ok_or_else(|| failed("the search result links to another site"))?;
-        let Some(page) = self.get(book_url.clone()).await? else {
+            .filter(|url| url.origin() == site.origin())
+            .ok_or_else(|| failed("the link leads to another site"))?;
+        let Some(page) = self.get(url.clone()).await? else {
             return Ok(None);
         };
-        parse_book_page(&page, book_url.as_str(), isbn13)
+        parse_book_page(&page, url.as_str())
+    }
+
+    /// Whether the address is on this site.
+    pub fn has(&self, address: &str) -> bool {
+        let address = reqwest::Url::parse(address).map(|url| url.origin()).ok();
+        address.is_some() && address == self.site().map(|url| url.origin()).ok()
+    }
+
+    fn site(&self) -> Result<reqwest::Url, LookupError> {
+        reqwest::Url::parse(&self.base).map_err(|_| failed("the site URL is not valid"))
+    }
+
+    async fn search_page(&self, term: &str) -> Result<String, LookupError> {
+        let mut url = self
+            .site()?
+            .join("/search")
+            .map_err(|_| failed("the site URL is not valid"))?;
+        url.query_pairs_mut().append_pair("q", term);
+        self.get(url)
+            .await?
+            .ok_or_else(|| failed("the search page answered 404"))
     }
 
     /// The page, or `None` for 404.
@@ -174,12 +210,35 @@ fn first_result(html: &str) -> Result<Option<String>, LookupError> {
     Err(failed("unexpected search page"))
 }
 
-/// The book on a product page, or `None` if it is not the one with this ISBN.
-fn parse_book_page(
-    html: &str,
-    page_url: &str,
-    isbn13: &str,
-) -> Result<Option<LookupMetadata>, LookupError> {
+/// The books among the search results.
+fn parse_results(html: &str, site: &reqwest::Url) -> Result<Vec<Candidate>, LookupError> {
+    first_result(html)?; // tells a block page from no results
+    let doc = Html::parse_document(html);
+    let books = doc.select(&RESULT).filter_map(|result| {
+        let link = result.select(&RESULT_TITLE).next()?;
+        let cover = result.select(&RESULT_COVER).next()?.value();
+        // Anything else is a calendar, a game and so on.
+        let edition = cover.attr("title")?.strip_prefix("Kniha: ")?;
+        let edition = RESULT_EDITION.captures(edition);
+        Some(Candidate {
+            title: element_text(link),
+            subtitle: result.select(&RESULT_SUBTITLE).next().map(element_text),
+            authors: result.select(&RESULT_AUTHOR).map(element_text).collect(),
+            publisher: edition.as_ref().map(|edition| clean_text(&edition[1])),
+            published_year: edition.as_ref().map(|edition| edition[2].to_string()),
+            cover_url: cover
+                .attr("src")
+                .and_then(|src| site.join(src).ok())
+                .map(String::from),
+            source_url: Some(site.join(link.value().attr("href")?).ok()?.to_string()),
+            source: "martinus".into(),
+        })
+    });
+    Ok(books.collect())
+}
+
+/// The book on a product page, or `None` if it is not a book. `isbn13` is empty if the page has none.
+fn parse_book_page(html: &str, page_url: &str) -> Result<Option<LookupMetadata>, LookupError> {
     let doc = Html::parse_document(html);
     let data: Vec<Value> = doc
         .select(&JSON_LD)
@@ -192,10 +251,6 @@ fn parse_book_page(
     let Some(book) = data.iter().find_map(find_book_node) else {
         return Ok(None);
     };
-    // Older books are listed under their ISBN-10.
-    if !text(book, "isbn").is_some_and(|isbn| is_same_isbn(&isbn, isbn13)) {
-        return Ok(None);
-    }
     let title = text(book, "name").ok_or_else(|| failed("the book has no title"))?;
 
     let detail = |names: &[&str]| {
@@ -216,7 +271,10 @@ fn parse_book_page(
     let publishers = named_values(book.get("publisher"));
 
     Ok(Some(LookupMetadata {
-        isbn13: isbn13.to_string(),
+        // Older books are listed under their ISBN-10.
+        isbn13: text(book, "isbn")
+            .and_then(|isbn| isbn13_from_source(&isbn))
+            .unwrap_or_default(),
         title,
         subtitle: text(book, "alternativeHeadline"),
         authors: named_values(book.get("author")),
@@ -284,7 +342,8 @@ mod tests {
     const BOOK_HTML: &str = include_str!("../testdata/martinus-book.html");
 
     fn parse(html: &str, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
-        parse_book_page(html, "https://www.martinus.sk/x", isbn13)
+        let book = parse_book_page(html, "https://www.martinus.sk/x")?;
+        Ok(book.filter(|book| book.isbn13 == isbn13))
     }
 
     #[test]
@@ -334,6 +393,28 @@ mod tests {
         let empty = r#"<p>Hľadali ste:</p><a class="mj-product__link" href="/1-tip/kniha">Tip</a>"#;
         assert!(first_result(empty).unwrap().is_none());
         assert!(first_result("<h1>Just a moment...</h1>").is_err());
+    }
+
+    #[test]
+    fn reads_the_books_among_the_results() {
+        let site = reqwest::Url::parse(MARTINUS_SITE).unwrap();
+        let books = parse_results(SEARCH_HTML, &site).unwrap();
+        assert_eq!(
+            books[0],
+            Candidate {
+                title: "Mrazené maškrty".into(),
+                subtitle: Some("Tradičné aj nevšedné ľadové osvieženie".into()),
+                authors: vec!["Doro Van Zandt".into()],
+                publisher: Some("Ikar".into()),
+                published_year: Some("2016".into()),
+                cover_url: Some("https://mrtns.sk/tovar/_l/224/l224983.jpg?v=17736655852".into()),
+                source_url: Some(format!("{MARTINUS_SITE}{BOOK_PATH}")),
+                source: "martinus".into(),
+            }
+        );
+        let game = SEARCH_HTML.replace("title=\"Kniha: Mraz", "title=\"Hra: Mraz");
+        assert_eq!(parse_results(&game, &site).unwrap().len(), books.len() - 1);
+        assert!(parse_results("<h1>Just a moment...</h1>", &site).is_err());
     }
 
     async fn client(respond: fn(&str) -> axum::response::Response) -> (MartinusClient, Requests) {

@@ -10,9 +10,11 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant as TokioInstant;
 
-use crate::isbn::is_same_isbn;
+use crate::isbn::{is_same_isbn, isbn13_from_source};
+use crate::matching::Candidate;
 use crate::parser::{
     extract_meta_refresh, is_recognized_search_page, parse_book_page, parse_search_links,
+    parse_search_results,
 };
 
 pub const SITE: &str = "https://www.databazeknih.cz";
@@ -267,8 +269,47 @@ impl DatabazeknihSource {
         Ok(book_matches_isbn(&book, isbn13).then_some(book))
     }
 
-    /// Look up a stored numeric id or `/prehled-knihy/...` path.
-    #[allow(dead_code)]
+    /// The first page of results for a title, in the site's order. It includes unrelated books.
+    pub async fn search_title(&self, title: &str) -> Result<Vec<Candidate>, SourceError> {
+        let page = self
+            .client
+            .get_html(&search_url(self.client.base(), title))
+            .await?;
+        if is_book_path(&page.final_url) {
+            let book = parse_book_page(&page.body, &page.final_url)
+                .ok_or_else(|| SourceError::Failed("book page could not be read".into()))?;
+            let text = |value: String| (!value.is_empty()).then_some(value);
+            return Ok(vec![Candidate {
+                title: book.title,
+                subtitle: text(book.subtitle),
+                authors: book.authors,
+                publisher: text(book.publisher),
+                published_year: text(book.published_year),
+                cover_url: text(book.cover),
+                source_url: text(book.url),
+                source: "databazeknih".into(),
+            }]);
+        }
+        let results = parse_search_results(&page.body);
+        if results.is_empty() && !is_recognized_search_page(&page.body) {
+            return Err(SourceError::Failed("unexpected search page".into()));
+        }
+        Ok(results
+            .into_iter()
+            .map(|book| Candidate {
+                title: book.title,
+                subtitle: None,
+                authors: book.authors,
+                publisher: None,
+                published_year: book.year,
+                cover_url: book.cover,
+                source_url: Some(format!("{SITE}{}", book.path)),
+                source: "databazeknih".into(),
+            })
+            .collect())
+    }
+
+    /// Look up a book by its address, stored numeric id or `/prehled-knihy/...` path.
     pub async fn lookup(&self, id: &str) -> Result<Option<BookMetadata>, SourceError> {
         let Some(path) = lookup_path(id) else {
             return Ok(None);
@@ -295,6 +336,13 @@ fn book_matches_isbn(book: &BookMetadata, isbn13: &str) -> bool {
         return true;
     }
     is_same_isbn(&book.isbn10, isbn13)
+}
+
+/// The ISBN-13 or publication number, or "" if the site has neither.
+pub fn book_number(book: &BookMetadata) -> String {
+    isbn13_from_source(&book.isbn13)
+        .or_else(|| isbn13_from_source(&book.isbn10))
+        .unwrap_or_else(|| book.publication_number.clone())
 }
 
 fn normalize_isbn(query: &Query) -> String {
@@ -749,6 +797,32 @@ mod tests {
             <div class="coverDiv"><img src="https://www.databazeknih.cz/img/books/{id}.jpg"></div>
             </body></html>"#
         )
+    }
+
+    #[tokio::test]
+    async fn title_search_reads_the_result_page_only() {
+        let html = include_str!("../testdata/search-results-duna.html");
+        let fake = Fake::new(&[("/vyhledavani/knihy", Reply::Html(html.into()), "")]);
+        let (source, _) = source_with(fake.clone(), Duration::ZERO).await;
+        let books = source.search_title("Duna").await.unwrap();
+        assert!(books.len() > 1);
+        assert_eq!(books[0].title, "Duna");
+        assert_eq!(books[0].authors, ["Frank Herbert"]);
+        assert_eq!(books[0].published_year.as_deref(), Some("2016"));
+        assert_eq!(
+            books[0].source_url.as_deref(),
+            Some("https://www.databazeknih.cz/prehled-knihy/duna-duna-297486")
+        );
+        assert!(books[0].cover_url.as_ref().unwrap().contains("297486"));
+        assert_eq!(fake.requests().len(), 1);
+
+        let blocked = Fake::new(&[(
+            "/vyhledavani/knihy",
+            Reply::Html("<h1>Wait</h1>".into()),
+            "",
+        )]);
+        let (source, _) = source_with(blocked, Duration::ZERO).await;
+        assert!(source.search_title("Duna").await.is_err());
     }
 
     #[tokio::test]

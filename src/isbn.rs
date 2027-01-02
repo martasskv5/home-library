@@ -15,6 +15,11 @@ static PUBLICATION_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Number given by this app to a book that has none, e.g. "HL-0001".
+static OWN_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?i:HL)[\s\-\u{2010}-\u{2014}\u{2212}]*([0-9]{1,9})\s*$").unwrap()
+});
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsbnError;
 
@@ -43,14 +48,19 @@ pub fn normalize_to_isbn13(raw: &str) -> Result<String, IsbnError> {
     }
 }
 
-/// Whether an ISBN given by a metadata source is this one. Some sources shorten an ISBN-13 to ten digits
-/// by just dropping the 978, which leaves an ISBN-10 with a wrong check digit.
+/// An ISBN given by a metadata source as an ISBN-13. Some sources shorten an ISBN-13 to ten digits by just
+/// dropping the 978, which leaves an ISBN-10 with a wrong check digit.
+pub fn isbn13_from_source(raw: &str) -> Option<String> {
+    normalize_to_isbn13(raw).ok().or_else(|| {
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+        let isbn13 = format!("978{digits}");
+        (digits.len() == 10 && is_valid_isbn13(&isbn13)).then_some(isbn13)
+    })
+}
+
+/// Whether an ISBN given by a metadata source is this one.
 pub fn is_same_isbn(raw: &str, isbn13: &str) -> bool {
-    if let Ok(normalized) = normalize_to_isbn13(raw) {
-        return normalized == isbn13;
-    }
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    digits.len() == 10 && isbn13.strip_prefix("978") == Some(digits.as_str())
+    isbn13_from_source(raw).as_deref() == Some(isbn13)
 }
 
 /// Canonical form (`75-011-73`) of the number Czechoslovak publishers printed in books before they used
@@ -60,9 +70,25 @@ pub fn normalize_publication_number(raw: &str) -> Option<String> {
     Some(format!("{}-{}-{}", &parts[1], &parts[2], &parts[3]))
 }
 
-/// What identifies a book in the catalog: an ISBN-13, or the publication number of an older book.
+/// The serial number of a number made by `own_number`, however it is written.
+pub fn parse_own_number(raw: &str) -> Option<u32> {
+    let serial = OWN_NUMBER.captures(raw)?[1].parse().ok()?;
+    (serial > 0).then_some(serial)
+}
+
+/// A number for a book that has none. Its letters keep it apart from ISBNs and publication numbers.
+pub fn own_number(serial: u32) -> String {
+    format!("HL-{serial:04}")
+}
+
+/// What identifies a book in the catalog: an ISBN-13, the publication number of an older book, or this
+/// app's own number.
 pub fn normalize_book_number(raw: &str) -> Result<String, IsbnError> {
-    normalize_to_isbn13(raw).or_else(|error| normalize_publication_number(raw).ok_or(error))
+    normalize_to_isbn13(raw).or_else(|error| {
+        normalize_publication_number(raw)
+            .or_else(|| parse_own_number(raw).map(own_number))
+            .ok_or(error)
+    })
 }
 
 fn is_hyphen(ch: char) -> bool {
@@ -196,6 +222,17 @@ mod tests {
             assert!(normalize_book_number(raw).is_err(), "{raw}");
         }
         assert!(normalize_to_isbn13("75-011-73").is_err());
+    }
+
+    #[test]
+    fn own_numbers_have_one_form() {
+        for raw in ["HL-0012", "hl 12", " HL12 ", "HL\u{2013}00012"] {
+            assert_eq!(normalize_book_number(raw).unwrap(), "HL-0012", "{raw}");
+        }
+        assert_eq!(normalize_book_number("HL-12345").unwrap(), "HL-12345");
+        for raw in ["HL", "HL-0", "HL-1a", "XHL-1", "HL-1234567890"] {
+            assert!(normalize_book_number(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

@@ -6,11 +6,12 @@ use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
-use crate::isbn::{is_czech_slovak, normalize_publication_number};
+use crate::isbn::{is_czech_slovak, normalize_publication_number, parse_own_number};
 use crate::library::LibraryClient;
 use crate::martinus::MartinusClient;
+use crate::matching::{Candidate, WantedBook, best_candidates};
 use crate::openlibrary::OpenLibraryClient;
-use crate::source::{BookMetadata, DatabazeknihSource, SourceError};
+use crate::source::{BookMetadata, DatabazeknihSource, SourceError, book_number};
 use crate::z3950::Server;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +61,18 @@ pub trait IsbnLookup: Send + Sync + 'static {
         &self,
         isbn13: &str,
     ) -> impl Future<Output = Result<Option<LookupMetadata>, LookupError>> + Send;
+
+    /// Books with a similar title, the best match first.
+    fn search_title(
+        &self,
+        wanted: &WantedBook,
+    ) -> impl Future<Output = Result<Vec<Candidate>, LookupError>> + Send;
+
+    /// The book at the `source_url` of a candidate. Its `isbn13` is empty if the source has no number.
+    fn lookup_source(
+        &self,
+        source_url: &str,
+    ) -> impl Future<Output = Result<Option<LookupMetadata>, LookupError>> + Send;
 }
 
 pub struct MetadataService {
@@ -84,6 +97,25 @@ impl MetadataService {
         }
     }
 
+    /// Search for the whole title, then for the main one if nothing similar was found.
+    async fn search_site(
+        &self,
+        site: Site,
+        wanted: &WantedBook,
+    ) -> Result<Vec<Candidate>, LookupError> {
+        for term in wanted.search_terms() {
+            let results = match site {
+                Site::Databazeknih => self.databazeknih.search_title(term).await?,
+                Site::Martinus => self.martinus.search_title(term).await?,
+            };
+            let books = best_candidates(wanted, results);
+            if !books.is_empty() {
+                return Ok(books);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     async fn lookup_on_sites(&self, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
         if let Some(book) = self.databazeknih.lookup_isbn(isbn13).await? {
             return Ok(Some(from_databazeknih(book, isbn13)));
@@ -101,8 +133,17 @@ impl MetadataService {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Site {
+    Databazeknih,
+    Martinus,
+}
+
 impl IsbnLookup for MetadataService {
     async fn lookup_isbn(&self, isbn13: &str) -> Result<Option<LookupMetadata>, LookupError> {
+        if parse_own_number(isbn13).is_some() {
+            return Ok(None);
+        }
         // Only databazeknih.cz knows the publication numbers of books from before ISBNs.
         if normalize_publication_number(isbn13).is_some() {
             let book = self.databazeknih.lookup_isbn(isbn13).await?;
@@ -122,6 +163,35 @@ impl IsbnLookup for MetadataService {
             }
             (None, site) => site,
         }
+    }
+
+    async fn search_title(&self, wanted: &WantedBook) -> Result<Vec<Candidate>, LookupError> {
+        let (databazeknih, martinus) = tokio::join!(
+            self.search_site(Site::Databazeknih, wanted),
+            self.search_site(Site::Martinus, wanted)
+        );
+        match (databazeknih, martinus) {
+            (Ok(mut books), Ok(more)) => {
+                books.extend(more);
+                Ok(best_candidates(wanted, books))
+            }
+            (Ok(books), Err(error)) | (Err(error), Ok(books)) if !books.is_empty() => {
+                eprintln!("[home-library] title search on one site only: {error:?}");
+                Ok(books)
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    async fn lookup_source(&self, source_url: &str) -> Result<Option<LookupMetadata>, LookupError> {
+        if self.martinus.has(source_url) {
+            return self.martinus.book(source_url).await;
+        }
+        let book = self.databazeknih.lookup(source_url).await?;
+        Ok(book.map(|book| {
+            let number = book_number(&book);
+            from_databazeknih(book, &number)
+        }))
     }
 }
 
@@ -397,6 +467,53 @@ mod tests {
             assert_eq!(book.source, "library");
             assert_eq!(book.source_url, None);
         }
+    }
+
+    #[tokio::test]
+    async fn a_title_is_searched_on_both_sites() {
+        let duna = |_: String| {
+            axum::response::Html(include_str!("../testdata/search-results-duna.html"))
+                .into_response()
+        };
+        let site = fake_server(duna).await;
+        let martinus = fake_server(|uri| martinus_with_book(&uri)).await;
+        let blocked = fake_server(|_| StatusCode::FORBIDDEN.into_response()).await;
+        let wanted = |title: &str| WantedBook {
+            title: title.into(),
+            ..WantedBook::default()
+        };
+        let service = MetadataService::new(Vec::new(), &site, &martinus, "http://127.0.0.1:1");
+        let (dune, sweets) = (wanted("Duna"), wanted("Mrazene maskrty"));
+        let (dune, sweets) =
+            tokio::join!(service.search_title(&dune), service.search_title(&sweets));
+        assert_eq!(dune.unwrap()[0].source, "databazeknih");
+        let sweets = sweets.unwrap();
+        assert_eq!(sweets.len(), 1);
+
+        let url = sweets[0].source_url.as_ref().unwrap();
+        let book = service.lookup_source(url).await.unwrap().unwrap();
+        assert_eq!(book.isbn13, "9788055147079");
+        // Only the book sites can be asked for a page.
+        let other = service
+            .lookup_source("http://127.0.0.1:1/prehled-knihy/x-1")
+            .await;
+        assert!(other.unwrap().is_none());
+
+        // One site is enough to suggest a book, but not to say that there is none.
+        let service = MetadataService::new(Vec::new(), &site, &blocked, "http://127.0.0.1:1");
+        assert!(
+            !service
+                .search_title(&wanted("Duna"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            service
+                .search_title(&wanted("Mrazene maskrty"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

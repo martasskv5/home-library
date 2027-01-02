@@ -1116,6 +1116,60 @@ dialog[open]::backdrop {
     border-radius: var(--radius-sm);
 }
 
+.again-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.4rem;
+    margin-top: 0.4rem;
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.again-check input {
+    flex: none;
+    width: auto;
+    min-height: 0;
+    margin: 0.2rem 0 0;
+}
+
+.candidate-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    margin: 0.4rem 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.candidate {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.4rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+}
+
+.candidate img,
+.candidate-no-cover {
+    flex: none;
+    width: 42px;
+    height: 60px;
+    object-fit: cover;
+    border-radius: 3px;
+}
+
+.candidate-no-cover {
+    display: grid;
+    place-items: center;
+}
+
+.candidate-info {
+    flex: 1;
+    min-width: 0;
+}
+
 .bulk-manual {
     display: flex;
     flex-wrap: wrap;

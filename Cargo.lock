@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "home-library"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "axum-server",

@@ -65,6 +65,10 @@ works on phones and desktops — there is no separate mobile app and no CDN depe
   has at least `isbn13` and `title` columns. Books already in the library are skipped, missing
   locations are created, and rows that cannot be read are listed. Import and export are in the
   header menu.
+- **Incomplete books** (entered by hand, or known to libraries only) can be looked up again from the
+  menu: by number, then by title. Title matches are only suggested; you choose the right one.
+- **Own numbers** such as `HL-0001` for books that have none. They cannot clash with ISBNs or
+  publication numbers, and can replace numbers made up earlier.
 - **Book detail page** at `/books/{id}` with the full description, genres and all other metadata.
   Click a cover or title in the library to open it.
 - **Saved covers.** Cover images are downloaded in the background and served from the server's own
@@ -199,12 +203,14 @@ All request/response JSON fields use `camelCase`.
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13 (or takes a publication number such as `75-011-73`; it is then used wherever the API has `isbn13`), fetches metadata without saving. Returns parsed metadata plus `alreadyOwnedCount`. |
+| `GET /api/lookup?isbn=<isbn>` | Strips hyphens/spaces, validates ISBN-10/ISBN-13, converts ISBN-10 to ISBN-13 (or takes a publication number such as `75-011-73`; it is then used wherever the API has `isbn13`), fetches metadata without saving. Own numbers (`HL-0001`) are accepted everywhere too, but never looked up. Returns parsed metadata plus `alreadyOwnedCount`. |
 | `GET /api/books?q=<text>&location=<location>&author=<text>&genre=<genre>&yearMin=<year>&yearMax=<year>&sort=<order>&limit=<n>&offset=<n>` | Saved books, default newest first. `q` matches title, authors or ISBN. `location` filters exact (case-insensitive); `location=__unassigned__` selects books without a location. `author` matches part of a name (the whole name with `authorExact=true`), `genre` a whole genre. Optional `sort` is `newest`, `title`, `author`, or `year`. Optional `limit` (`1–100`) and `offset` paginate results; response includes `total` matching books and distinct assigned `locations` for filter chips, and `facets`: `authors`, `genres` and `years` with their book counts, each ignoring its own filter. |
-| `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. |
+| `POST /api/books` | Saves a physical copy and returns `201`. `location` must match an existing managed location (case-insensitively; the canonical spelling is stored) or be `null`/omitted. Unknown locations return `400` with `code: "invalid_location"`. A duplicate `isbn13` returns `409` with `code: "duplicate_isbn"` and `alreadyOwnedCount` unless `confirmDuplicate: true` (body) or `?confirmDuplicate=true` (query) is supplied. With `ownNumber: true` instead of `isbn13`, the book gets the next own number. |
 | `GET /api/books/{id}` | One saved book; unknown ids return `404`. |
 | `GET /api/books/unmatched` | `{"books": […]}`: saved books without a `sourceUrl`, i.e. entered by hand, imported without a source, or found only in a library catalogue. |
-| `POST /api/books/{id}/lookup` | Looks the book's ISBN up again, saves what was found and returns the updated book. Fields the source lacks and `location` are kept. Errors are those of `/api/lookup`; the book is then unchanged. |
+| `POST /api/books/{id}/lookup` | Looks the book's ISBN up again, saves what was found and returns the updated book. Fields the source lacks and `location` are kept. Errors are those of `/api/lookup`; the book is then unchanged. If the title found is quite different, returns `409` with `code: "different_book"` and the `candidate`; repeat with `{"confirm": true}` to accept it. With `{"sourceUrl": "…"}` of a candidate, takes the details from that page instead, and with `"replaceNumber": true` its number as well, or the next own number if it has none. |
+| `GET /api/books/{id}/candidates` | `{"candidates": […]}`: books with a similar title on Databáze knih and Martinus, the best match first, going by the saved title, authors, year and publisher. Nothing is saved. |
+| `POST /api/books/own-numbers` | Replaces the numbers of the books in `{"ids": […]}` with the next own numbers. Copies with the same number keep sharing one. Returns the changed `books`. |
 | `GET /api/books/{id}/cover` | The saved cover image. Redirects (`307`) to `coverUrl` while it is not saved yet; `404` with `code: "cover_not_found"` if the book has none. |
 | `PATCH /api/books/{id}` | Updates `location` (existing managed location name or `null` to clear) and/or editable metadata: `title`, `subtitle`, `authors`, `publisher`, `publishedYear`, `language`, `pages`, `rating`, `genres`, `description`, `coverUrl`, `sourceId`, `sourceUrl`. Returns the updated book. |
 | `DELETE /api/books/{id}` | Deletes a copy (`204`); unknown ids return `404`. |
@@ -246,7 +252,8 @@ Error semantics:
   name, or assignment to a location that has not been created (`code: "invalid_location"`).
 - `404` — all metadata sources asked returned a real no-match (`code: "isbn_not_found"`). Only this case
   enables the UI's manual-save fallback.
-- `409` — duplicate ISBN needs confirmation (`duplicate_isbn`) or a location name already exists
+- `409` — duplicate ISBN needs confirmation (`duplicate_isbn`), the number belongs to a book with a
+  different title (`different_book`), or a location name already exists
   (`duplicate_location`).
 - `429` with `Retry-After` — upstream metadata site is throttling.
 - `502` — network failure, timeout, unexpected/blocked HTML, or invalid JSON from a metadata source.

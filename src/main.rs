@@ -7,6 +7,7 @@ mod isbn;
 mod library;
 mod lookup;
 mod martinus;
+mod matching;
 mod openlibrary;
 mod parser;
 mod source;
@@ -39,6 +40,7 @@ use db::{
 use import::CsvError;
 use isbn::{IsbnError, normalize_book_number, normalize_to_isbn13};
 use lookup::{IsbnLookup, LookupError, LookupMetadata, MetadataService};
+use matching::{Candidate, WantedBook, could_be_same_book};
 use source::SITE;
 
 const DEFAULT_DATABASE_PATH: &str = "/data/books.db";
@@ -167,7 +169,9 @@ fn routes<L: IsbnLookup>(db: Db, lookup: L, covers: Covers) -> Router {
                 .delete(api_delete_book::<L>),
         )
         .route("/api/books/unmatched", get(api_unmatched_books::<L>))
+        .route("/api/books/own-numbers", post(api_give_own_numbers::<L>))
         .route("/api/books/{id}/lookup", post(api_lookup_book::<L>))
+        .route("/api/books/{id}/candidates", get(api_book_candidates::<L>))
         .route("/api/books/{id}/cover", get(api_book_cover::<L>))
         .route(
             "/api/locations",
@@ -250,7 +254,22 @@ async fn api_lookup<L: IsbnLookup>(
 
 /// Ask the metadata sources; everything but a match is an error response.
 async fn find_metadata(lookup: &impl IsbnLookup, isbn13: &str) -> Result<LookupMetadata, Response> {
-    let Ok(result) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup.lookup_isbn(isbn13)).await else {
+    ask_sources(lookup.lookup_isbn(isbn13))
+        .await?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "isbn_not_found",
+                "No metadata was found for this ISBN in the library catalogues, Databáze knih, Martinus or Open Library.",
+            )
+        })
+}
+
+/// The answer of the metadata sources, or the error response.
+async fn ask_sources<T>(
+    answer: impl Future<Output = Result<T, LookupError>>,
+) -> Result<T, Response> {
+    let Ok(result) = tokio::time::timeout(LOOKUP_TIMEOUT, answer).await else {
         return Err(api_error(
             StatusCode::BAD_GATEWAY,
             "lookup_failed",
@@ -258,12 +277,7 @@ async fn find_metadata(lookup: &impl IsbnLookup, isbn13: &str) -> Result<LookupM
         ));
     };
     match result {
-        Ok(Some(metadata)) => Ok(metadata),
-        Ok(None) => Err(api_error(
-            StatusCode::NOT_FOUND,
-            "isbn_not_found",
-            "No metadata was found for this ISBN in the library catalogues, Databáze knih, Martinus or Open Library.",
-        )),
+        Ok(answer) => Ok(answer),
         Err(LookupError::RateLimited {
             retry_after_seconds,
         }) => Err(rate_limit_error(retry_after_seconds)),
@@ -287,8 +301,67 @@ async fn api_unmatched_books<L: IsbnLookup>(State(app): State<Arc<AppState<L>>>)
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct BookLookupRequest {
+    /// Use the book at this address, one of the candidates, instead of looking up the number.
+    source_url: Option<String>,
+    /// The saved number is not real: replace it with that of the book at `source_url`, or with an own
+    /// number if the source has none.
+    replace_number: bool,
+    /// Accept what the number leads to even if it has a different title.
+    confirm: bool,
+}
+
 /// Look a saved book up again and replace its metadata with what was found.
 async fn api_lookup_book<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    Path(id): Path<i64>,
+    request: Option<Json<BookLookupRequest>>,
+) -> Response {
+    let request = request.map(|Json(request)| request).unwrap_or_default();
+    let book = match app.db.get_book(id) {
+        Ok(Some(book)) => book,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
+        Err(error) => return database_error(error),
+    };
+    if let Some(source_url) = filled(&request.source_url) {
+        let found = match ask_sources(app.lookup.lookup_source(source_url)).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "source_not_found",
+                    "There is no book at this address on Databáze knih or Martinus.",
+                );
+            }
+            Err(response) => return response,
+        };
+        let number = found.isbn13.clone();
+        let mut updates = metadata_updates(found);
+        if request.replace_number {
+            if !number.is_empty() {
+                updates.push(("isbn13", FieldValue::Text(number)));
+            } else if let Err(error) = app.db.give_own_numbers(&[id]) {
+                return database_error(error);
+            }
+        }
+        return save_updates(&app, id, &updates).await;
+    }
+    let found = match find_metadata(app.lookup.as_ref(), &book.isbn13).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    // A number that the user made up may belong to another book.
+    if !request.confirm && !could_be_same_book(&book.title, &found.title, found.subtitle.as_deref())
+    {
+        return different_book_error(found);
+    }
+    save_updates(&app, id, &metadata_updates(found)).await
+}
+
+/// Books that could be this one, going by what was entered by hand.
+async fn api_book_candidates<L: IsbnLookup>(
     State(app): State<Arc<AppState<L>>>,
     Path(id): Path<i64>,
 ) -> Response {
@@ -297,9 +370,40 @@ async fn api_lookup_book<L: IsbnLookup>(
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "book_not_found", "Book not found."),
         Err(error) => return database_error(error),
     };
-    match find_metadata(app.lookup.as_ref(), &book.isbn13).await {
-        Ok(metadata) => save_updates(&app, id, &metadata_updates(metadata)).await,
+    let wanted = WantedBook {
+        title: book.title,
+        authors: book.authors,
+        publisher: book.publisher,
+        published_year: book.published_year,
+    };
+    match ask_sources(app.lookup.search_title(&wanted)).await {
+        Ok(candidates) => Json(json!({ "candidates": candidates })).into_response(),
         Err(response) => response,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnNumbersRequest {
+    ids: Vec<i64>,
+}
+
+async fn api_give_own_numbers<L: IsbnLookup>(
+    State(app): State<Arc<AppState<L>>>,
+    payload: Result<Json<OwnNumbersRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+    match app.db.give_own_numbers(&request.ids) {
+        Ok(books) => Json(json!({ "books": books })).into_response(),
+        Err(error) => database_error(error),
     }
 }
 
@@ -450,6 +554,9 @@ struct NewBookRequest {
     location: Option<String>,
     #[serde(default)]
     confirm_duplicate: bool,
+    /// The book has no number; give it the next own one.
+    #[serde(default)]
+    own_number: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -523,6 +630,7 @@ async fn api_create_book<L: IsbnLookup>(
     };
 
     let confirmed = request.confirm_duplicate || params.confirm_duplicate;
+    let own_number = request.own_number;
     let mut new_book = match validate_new_book(request) {
         Ok(book) => book,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", &message),
@@ -534,7 +642,14 @@ async fn api_create_book<L: IsbnLookup>(
         }
     }
 
-    match app.db.insert_book_checked(&new_book, confirmed) {
+    let inserted = if own_number {
+        app.db
+            .insert_book_with_own_number(&new_book)
+            .map(InsertOutcome::Inserted)
+    } else {
+        app.db.insert_book_checked(&new_book, confirmed)
+    };
+    match inserted {
         Ok(InsertOutcome::Inserted(book)) => {
             app.covers.wake();
             let mut response = (StatusCode::CREATED, Json(book.clone())).into_response();
@@ -549,11 +664,15 @@ async fn api_create_book<L: IsbnLookup>(
 }
 
 fn validate_new_book(request: NewBookRequest) -> Result<NewBook, String> {
-    let raw_isbn = request
-        .isbn13
-        .ok_or_else(|| "isbn13 is required".to_string())?;
-    let isbn13 = normalize_book_number(&raw_isbn)
-        .map_err(|_| "Invalid ISBN. Use a valid ISBN-10 or ISBN-13, or the number of an older book such as 75-011-73.".to_string())?;
+    let isbn13 = if request.own_number {
+        String::new() // given when it is saved
+    } else {
+        let raw_isbn = request
+            .isbn13
+            .ok_or_else(|| "isbn13 is required".to_string())?;
+        normalize_book_number(&raw_isbn)
+            .map_err(|_| "Invalid ISBN. Use a valid ISBN-10 or ISBN-13, or the number of an older book such as 75-011-73.".to_string())?
+    };
     let title = clean_required(request.title, "title is required")?;
     if let Some(rating) = request.rating {
         if !rating.is_finite() || !(0.0..=5.0).contains(&rating) {
@@ -1275,6 +1394,25 @@ fn duplicate_error(owned: i64) -> Response {
         .into_response()
 }
 
+fn different_book_error(found: LookupMetadata) -> Response {
+    let error = format!(
+        "This number belongs to a book with a different title: {}.",
+        found.title
+    );
+    let candidate = Candidate {
+        title: found.title,
+        subtitle: found.subtitle,
+        authors: found.authors,
+        publisher: found.publisher,
+        published_year: found.published_year,
+        cover_url: found.cover_url,
+        source_url: found.source_url,
+        source: found.source,
+    };
+    let body = json!({ "error": error, "code": "different_book", "candidate": candidate });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 fn database_error(error: DbError) -> Response {
     eprintln!("[home-library] database error: {error}");
     api_error(
@@ -1296,6 +1434,8 @@ mod tests {
     #[derive(Clone)]
     enum FakeResponse {
         Book(LookupMetadata),
+        /// Not known by its number.
+        ByTitle(LookupMetadata),
         NotFound,
         Failed,
         RateLimited,
@@ -1309,12 +1449,33 @@ mod tests {
         async fn lookup_isbn(&self, _: &str) -> Result<Option<LookupMetadata>, LookupError> {
             match &self.response {
                 FakeResponse::Book(book) => Ok(Some(book.clone())),
-                FakeResponse::NotFound => Ok(None),
+                FakeResponse::NotFound | FakeResponse::ByTitle(_) => Ok(None),
                 FakeResponse::Failed => Err(LookupError::Failed("simulated upstream block".into())),
                 FakeResponse::RateLimited => Err(LookupError::RateLimited {
                     retry_after_seconds: 42,
                 }),
             }
+        }
+
+        async fn search_title(&self, wanted: &WantedBook) -> Result<Vec<Candidate>, LookupError> {
+            let FakeResponse::ByTitle(book) = &self.response else {
+                return Ok(Vec::new());
+            };
+            let candidate = Candidate {
+                title: format!("{} {}", wanted.title, wanted.authors.join(" ")),
+                source_url: book.source_url.clone(),
+                ..Candidate::default()
+            };
+            Ok(vec![candidate])
+        }
+
+        async fn lookup_source(&self, url: &str) -> Result<Option<LookupMetadata>, LookupError> {
+            Ok(match &self.response {
+                FakeResponse::ByTitle(book) if book.source_url.as_deref() == Some(url) => {
+                    Some(book.clone())
+                }
+                _ => None,
+            })
         }
     }
 
@@ -1484,6 +1645,115 @@ mod tests {
 
         let (status, _, _) = request(app, "POST", "/api/books/99/lookup", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_book_found_by_title_is_saved_only_when_chosen() {
+        let db = Db::open_in_memory().unwrap();
+        let app = routes(
+            db.clone(),
+            FakeLookup {
+                response: FakeResponse::ByTitle(sample_metadata()),
+            },
+        );
+        let made_up = NewBook {
+            isbn13: "66-999-95".into(),
+            title: "Tajny zivot".into(),
+            authors: vec!["Mole".into()],
+            ..NewBook::default()
+        };
+        let id = db.insert_book(&made_up).unwrap().id;
+        let other_id = db.insert_book(&made_up).unwrap().id;
+        let uri = format!("/api/books/{id}/lookup");
+
+        let (status, _, _) = request(app.clone(), "POST", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let candidates = format!("/api/books/{id}/candidates");
+        let (status, _, body) = request(app.clone(), "GET", &candidates, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let candidate = json_body(&body)["candidates"][0].take();
+        assert_eq!(candidate["title"], "Tajny zivot Mole");
+        assert_eq!(db.get_book(id).unwrap().unwrap().title, "Tajny zivot");
+
+        let wrong = json!({ "sourceUrl": "https://example.test/other" });
+        let (status, _, body) = request(app.clone(), "POST", &uri, Some(wrong)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&body)["code"], "source_not_found");
+
+        let keep = json!({ "sourceUrl": candidate["sourceUrl"] });
+        let other = format!("/api/books/{other_id}/lookup");
+        let (status, _, body) = request(app.clone(), "POST", &other, Some(keep)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["isbn13"], "66-999-95");
+        let replace = json!({ "sourceUrl": candidate["sourceUrl"], "replaceNumber": true });
+        let (status, _, body) = request(app, "POST", &uri, Some(replace)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["isbn13"], "9788055189376");
+        assert_eq!(json_body(&body)["title"], "Tajný život kníh");
+
+        // The source has no number either.
+        let without_number = LookupMetadata {
+            isbn13: String::new(),
+            ..sample_metadata()
+        };
+        let response = FakeResponse::ByTitle(without_number);
+        let app = routes(db.clone(), FakeLookup { response });
+        for replace in [false, true] {
+            let choice = json!({ "sourceUrl": candidate["sourceUrl"], "replaceNumber": replace });
+            let (_, _, body) = request(app.clone(), "POST", &other, Some(choice)).await;
+            let expected = if replace { "HL-0001" } else { "66-999-95" };
+            assert_eq!(json_body(&body)["isbn13"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_made_up_isbn_does_not_replace_the_book_with_another_one() {
+        let db = Db::open_in_memory().unwrap();
+        let app = routes(
+            db.clone(),
+            FakeLookup {
+                response: FakeResponse::Book(sample_metadata()),
+            },
+        );
+        let made_up = NewBook {
+            isbn13: "9788055189376".into(),
+            title: "Jarný receptár".into(),
+            ..NewBook::default()
+        };
+        let book = db.insert_book(&made_up).unwrap();
+        let uri = format!("/api/books/{}/lookup", book.id);
+        let (status, _, body) = request(app.clone(), "POST", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json_body(&body)["code"], "different_book");
+        assert_eq!(json_body(&body)["candidate"]["title"], "Tajný život kníh");
+        assert_eq!(db.get_book(book.id).unwrap().unwrap(), book);
+
+        let confirm = json!({ "confirm": true });
+        let (status, _, body) = request(app, "POST", &uri, Some(confirm)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["title"], "Tajný život kníh");
+    }
+
+    #[tokio::test]
+    async fn books_without_a_number_get_their_own() {
+        let db = Db::open_in_memory().unwrap();
+        let response = FakeResponse::NotFound;
+        let app = routes(db.clone(), FakeLookup { response });
+        let old = json!({ "isbn13": "66-999-88", "title": "Kuchárka" });
+        let (_, _, body) = request(app.clone(), "POST", "/api/books", Some(old)).await;
+        let id = json_body(&body)["id"].take();
+        let new = json!({ "ownNumber": true, "title": "Zošit" });
+        let (status, _, body) = request(app.clone(), "POST", "/api/books", Some(new)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json_body(&body)["isbn13"], "HL-0001");
+
+        let uri = "/api/books/own-numbers";
+        let (status, _, body) =
+            request(app.clone(), "POST", uri, Some(json!({ "ids": [id] }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body)["books"][0]["isbn13"], "HL-0002");
+        let (status, _, _) = request(app, "POST", uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

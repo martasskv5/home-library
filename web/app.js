@@ -80,8 +80,14 @@ function safeHttpUrl(raw) {
     return "";
 }
 
+/** A number this app gave to a book that has none. */
+function isOwnNumber(number) {
+    return String(number).startsWith("HL-");
+}
+
 /** Books from before ISBNs have a publication number, which is stored with hyphens. */
 function numberLabel(number) {
+    if (isOwnNumber(number)) return t("book.ownNumber");
     return String(number).includes("-") ? t("book.publicationNumber") : "ISBN";
 }
 
@@ -671,11 +677,14 @@ function populatePreview(book) {
     markQuickLocation();
 }
 
+/** Without a number, the book gets one of this app when it is saved. */
 function showManualForm(rawIsbn) {
     state.preview = null;
     state.manualMode = true;
     $("manualForm").reset();
     $("manualIsbn").textContent = String(rawIsbn || "").trim();
+    $("manualNotFound").hidden = !rawIsbn;
+    $("manualNoNumber").hidden = Boolean(rawIsbn);
     $("previewContent").hidden = true;
     $("manualForm").hidden = false;
     $("addCard").hidden = false;
@@ -757,18 +766,10 @@ async function savePreview() {
 }
 
 async function saveManual() {
-    const isbnRaw = $("manualIsbn").textContent.trim();
-    const isbn13 = isbnRaw
-        ? String(isbnRaw)
-              .replace(/[^0-9X]/gi, "")
-              .toUpperCase()
-        : null;
-    if (!isbn13) {
-        showStatus(t("add.enterValidIsbn"), "error");
-        return;
-    }
+    const isbn13 = $("manualIsbn").textContent.trim() || null;
     const payload = {
         isbn13,
+        ownNumber: !isbn13,
         title: $("manualTitle").value.trim(),
         subtitle: $("manualSubtitle").value.trim() || null,
         authors: $("manualAuthors").value.trim()
@@ -1257,29 +1258,53 @@ async function deleteLocation(id) {
 /* -----------------------------------------------------------------
    LOOKING UP MANUAL ENTRIES AGAIN
    ----------------------------------------------------------------- */
-// Items: { book, status: waiting|loading|found|missing|failed, note }
+// Items: { book, status: waiting|loading|found|choose|missing|failed, note, candidates, replaceNumber, giveOwn }
+// "choose" means that the title search suggested `candidates`. `replaceNumber` is whether the number
+// is not real and the chosen one's should replace it, `giveOwn` whether the book is ticked to get a number of this app.
 const again = { items: [], running: false, updated: 0 };
 
+/** Publication numbers with the serial number 999 are hardly ever real. */
+function isMadeUpNumber(number) {
+    return isOwnNumber(number) || /^\d{2}-999-\d{2}$/.test(number);
+}
+
+function newAgainItem(book) {
+    const madeUp = isMadeUpNumber(book.isbn13);
+    return {
+        book,
+        status: "waiting",
+        note: "",
+        candidates: [],
+        replaceNumber: madeUp,
+        giveOwn: madeUp && !isOwnNumber(book.isbn13),
+    };
+}
+
 /** Look up a saved book again; the server saves what it finds. */
-async function lookUpSavedBook(id) {
-    const response = await fetch(`/api/books/${id}/lookup`, { method: "POST" });
+async function lookUpSavedBook(id, options = {}) {
+    const response = await fetch(`/api/books/${id}/lookup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options),
+    });
     return { response, data: await readJson(response) };
 }
 
 async function lookUpOpenBook(button) {
-    const id = state.bookId;
     button.disabled = true;
-    showBookStatus(t("bulk.loading"), "info");
     try {
-        const { response, data } = await lookUpSavedBook(id);
-        if (response.ok) {
-            showToast(t("book.updated", data), "success");
-            await refresh();
-        } else if (state.bookId === id) {
-            showBookStatus(apiError(response, data, "add.lookupFailed"), response.status === 404 ? "warn" : "error");
+        const response = await fetch(`/api/books/${state.bookId}`);
+        const book = await readJson(response);
+        if (!response.ok) {
+            showBookStatus(apiError(response, book, "book.loadFailed"), "error");
+            return;
         }
+        $("againDialog").showModal();
+        if (again.running) return;
+        again.items = [newAgainItem(book)];
+        runAgain();
     } catch (_) {
-        if (state.bookId === id) showBookStatus(t("common.unreachable"), "error");
+        showBookStatus(t("common.unreachable"), "error");
     } finally {
         button.disabled = false;
     }
@@ -1292,21 +1317,67 @@ function showAgainStatus(message, kind) {
     el.className = `status bulk-status status-${kind || "info"}`;
 }
 
-function renderAgain() {
-    $("againList").innerHTML = again.items
-        .map(({ book, status, note }) => {
-            const details = [book.authors.join(", "), numberText(book.isbn13)].filter(Boolean).join(" · ");
-            const noteClass = { found: " bulk-note-success", failed: " bulk-note-error" }[status] || "";
-            return `<li class="again-item">
+function candidateHtml(candidate, itemIndex, index) {
+    const cover = safeHttpUrl(candidate.coverUrl);
+    const url = safeHttpUrl(candidate.sourceUrl);
+    const title = escapeHtml([candidate.title, candidate.subtitle].filter(Boolean).join(": "));
+    const details = [
+        (candidate.authors || []).join(", "),
+        candidate.publisher,
+        candidate.publishedYear,
+        sourceNames(candidate.source),
+    ].filter(Boolean);
+    return `<li class="candidate">
+        ${cover ? `<img src="${escapeHtml(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<span class="candidate-no-cover" aria-hidden="true">📖</span>'}
+        <div class="candidate-info">
+          <p class="bulk-title">${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${title}</a>` : title}</p>
+          <p class="bulk-details">${escapeHtml(details.join(" · "))}</p>
+          ${candidate.byNumber ? `<p class="bulk-note">${escapeHtml(t("again.sameNumber"))}</p>` : ""}
+        </div>
+        <button type="button" class="btn btn-small btn-secondary" data-choose="${itemIndex}:${index}">${escapeHtml(t("again.choose"))}</button>
+      </li>`;
+}
+
+function againItemHtml(item, itemIndex) {
+    const { book, status, note } = item;
+    const details = [book.authors.join(", "), numberText(book.isbn13)].filter(Boolean).join(" · ");
+    const noteClass = { found: " bulk-note-success", failed: " bulk-note-error" }[status] || "";
+    const checkbox = (name, label) =>
+        `<label class="again-check"><input type="checkbox" data-again-check="${itemIndex}:${name}"${item[name] ? " checked" : ""} /> <span>${escapeHtml(label)}</span></label>`;
+    const choosing = status === "choose";
+    return `<li class="again-item">
         <p class="bulk-title">${escapeHtml(book.title)}</p>
         <p class="bulk-details">${escapeHtml(details)}</p>
         ${note ? `<p class="bulk-note${noteClass}">${escapeHtml(note)}</p>` : ""}
+        ${
+            choosing
+                ? `<ul class="candidate-list">${item.candidates.map((candidate, index) => candidateHtml(candidate, itemIndex, index)).join("")}</ul>
+        ${checkbox("replaceNumber", t("again.replaceNumber", { number: book.isbn13 }))}`
+                : ""
+        }
+        ${status === "found" || isOwnNumber(book.isbn13) ? "" : checkbox("giveOwn", t("again.giveOwn"))}
       </li>`;
-        })
-        .join("");
+}
+
+function renderAgain() {
+    $("againList").innerHTML = again.items.map(againItemHtml).join("");
     const left = again.items.filter(({ status }) => status === "waiting" || status === "loading").length;
     $("againPending").textContent = again.running && left ? tn("bulk.pending", left) : "";
-    $("againStartBtn").disabled = again.running || again.items.every(({ status }) => status === "found");
+    const done = ({ status }) => status === "found" || status === "choose";
+    $("againStartBtn").disabled = again.running || again.items.every(done);
+    renderOwnNumbersButton();
+}
+
+function booksForOwnNumbers() {
+    return again.items.filter((item) => item.giveOwn && item.status !== "found").map(({ book }) => book);
+}
+
+function renderOwnNumbersButton() {
+    const count = booksForOwnNumbers().length;
+    const button = $("ownNumbersBtn");
+    button.hidden = count === 0;
+    button.disabled = again.running || again.items.some(({ status }) => status === "loading");
+    button.textContent = tn("again.giveOwnTo", count);
 }
 
 async function openAgainDialog() {
@@ -1322,7 +1393,7 @@ async function openAgainDialog() {
             showAgainStatus(apiError(response, data, "library.loadFailed"), "error");
             return;
         }
-        again.items = data.books.map((book) => ({ book, status: "waiting", note: "" }));
+        again.items = data.books.map(newAgainItem);
         showAgainStatus(again.items.length ? "" : t("again.none"), "success");
         renderAgain();
     } catch (_) {
@@ -1336,7 +1407,7 @@ async function runAgain() {
     again.updated = 0;
     showAgainStatus("");
     for (const item of again.items) {
-        if (item.status !== "found") Object.assign(item, { status: "waiting", note: "" });
+        if (item.status !== "found" && item.status !== "choose") Object.assign(item, { status: "waiting", note: "" });
     }
     for (;;) {
         const item = again.items.find(({ status }) => status === "waiting");
@@ -1347,30 +1418,123 @@ async function runAgain() {
     }
     again.running = false;
     renderAgain();
-    showAgainStatus(tn("again.done", again.updated), again.updated ? "success" : "info");
+    const choices = again.items.filter(({ status }) => status === "choose").length;
+    const summary = [tn("again.done", again.updated), choices ? tn("again.toChoose", choices) : ""];
+    showAgainStatus(summary.filter(Boolean).join(" "), again.updated ? "success" : "info");
     if (again.updated) await refresh();
 }
 
-/** Returns the seconds to wait before the next lookup. */
+/** By number, then by title. Returns the seconds to wait before the next lookup. */
 async function lookUpAgainItem(item) {
-    Object.assign(item, { status: "loading", note: t("bulk.loading") });
+    Object.assign(item, { status: "loading", note: t("bulk.loading"), candidates: [] });
     renderAgain();
     try {
         const { response, data } = await lookUpSavedBook(item.book.id);
         if (response.ok) {
             again.updated += 1;
             Object.assign(item, { status: "found", note: t("again.found", data) });
-        } else if (data.code === "isbn_not_found") {
-            Object.assign(item, { status: "missing", note: t("again.missing") });
-        } else {
-            const note = apiError(response, data, "add.lookupFailed");
-            Object.assign(item, { status: response.status === 429 ? "waiting" : "failed", note });
-            if (response.status === 429) return Math.min(Number(response.headers.get("Retry-After")) || 60, 300);
+            return 0;
         }
+        if (data.code !== "isbn_not_found" && data.code !== "different_book") {
+            return againItemFailed(item, response, data);
+        }
+        if (data.candidate) {
+            item.candidates.push({ ...data.candidate, byNumber: true });
+            item.replaceNumber = true; // unless it is this candidate, the number is another book's
+        }
+
+        const titleResponse = await fetch(`/api/books/${item.book.id}/candidates`);
+        const titleData = await readJson(titleResponse);
+        if (titleResponse.ok) item.candidates.push(...titleData.candidates);
+        else if (!item.candidates.length) return againItemFailed(item, titleResponse, titleData);
+        if (item.candidates.length) Object.assign(item, { status: "choose", note: t("again.isItOneOfThese") });
+        else Object.assign(item, { status: "missing", note: t("again.missing") });
     } catch (_) {
         Object.assign(item, { status: "failed", note: t("common.unreachable") });
     }
     return 0;
+}
+
+function againItemFailed(item, response, data) {
+    const throttled = response.status === 429;
+    const note = apiError(response, data, "add.lookupFailed");
+    Object.assign(item, { status: throttled ? "waiting" : "failed", note });
+    return throttled ? Math.min(Number(response.headers.get("Retry-After")) || 60, 300) : 0;
+}
+
+async function chooseCandidate(item, candidate) {
+    Object.assign(item, { status: "loading", note: t("bulk.loading") });
+    renderAgain();
+    let problem = "";
+    try {
+        const options = candidate.byNumber
+            ? { confirm: true }
+            : { sourceUrl: candidate.sourceUrl, replaceNumber: item.replaceNumber };
+        const { response, data } = await lookUpSavedBook(item.book.id, options);
+        if (response.ok) {
+            Object.assign(item, { status: "found", book: data, note: t("again.found", data) });
+        } else {
+            problem = apiError(response, data, "add.lookupFailed");
+        }
+    } catch (_) {
+        problem = t("common.unreachable");
+    }
+    if (problem) Object.assign(item, { status: "choose", note: problem });
+    renderAgain();
+    if (!problem) await refresh();
+}
+
+async function giveOwnNumbers() {
+    const books = booksForOwnNumbers();
+    if (!books.length || !window.confirm(tn("again.confirmOwn", books.length))) return;
+    $("ownNumbersBtn").disabled = true;
+    try {
+        const response = await fetch("/api/books/own-numbers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids: books.map(({ id }) => id) }),
+        });
+        const data = await readJson(response);
+        if (!response.ok) {
+            showAgainStatus(apiError(response, data, "add.saveFailed"), "error");
+            return;
+        }
+        const changed = new Map(data.books.map((book) => [book.id, book]));
+        for (const item of again.items) {
+            const book = changed.get(item.book.id);
+            if (!book) continue;
+            const candidates = item.candidates.filter(({ byNumber }) => !byNumber);
+            Object.assign(item, { book, giveOwn: false, replaceNumber: true, candidates });
+            if (item.status === "choose" && !candidates.length) {
+                Object.assign(item, { status: "missing", note: t("again.missing") });
+            }
+        }
+        showAgainStatus(tn("again.ownGiven", changed.size), "success");
+        await refresh();
+    } catch (_) {
+        showAgainStatus(t("common.unreachable"), "error");
+    } finally {
+        renderAgain();
+    }
+}
+
+function initAgain() {
+    $("againStartBtn").addEventListener("click", runAgain);
+    $("ownNumbersBtn").addEventListener("click", giveOwnNumbers);
+    $("againList").addEventListener("click", (event) => {
+        const button = event.target.closest("[data-choose]");
+        if (!button) return;
+        const [itemIndex, index] = button.dataset.choose.split(":").map(Number);
+        const item = again.items[itemIndex];
+        chooseCandidate(item, item.candidates[index]);
+    });
+    $("againList").addEventListener("change", (event) => {
+        const input = event.target.closest("[data-again-check]");
+        if (!input) return;
+        const [itemIndex, name] = input.dataset.againCheck.split(":");
+        again.items[Number(itemIndex)][name] = input.checked;
+        renderOwnNumbersButton();
+    });
 }
 
 /* -----------------------------------------------------------------
@@ -1544,6 +1708,13 @@ function init() {
         });
     }
 
+    $("noNumberBtn").addEventListener("click", async () => {
+        await stopScanner();
+        state.lookupToken += 1; // forget a lookup that is still running
+        showStatus("");
+        showManualForm("");
+    });
+
     const cancelAddBtn = $("cancelAddBtn");
     if (cancelAddBtn) cancelAddBtn.addEventListener("click", closeAddDialog);
 
@@ -1658,7 +1829,7 @@ function init() {
     });
 
     $("lookUpAgainBtn").addEventListener("click", openAgainDialog);
-    $("againStartBtn").addEventListener("click", runAgain);
+    initAgain();
     $("closeAgainBtn").addEventListener("click", () => $("againDialog").close());
     $("againDialog").addEventListener("click", (event) => {
         if (event.target === $("againDialog")) $("againDialog").close();

@@ -16,7 +16,7 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 
-use crate::isbn::normalize_book_number;
+use crate::isbn::{normalize_book_number, own_number, parse_own_number};
 
 pub const UNASSIGNED_FILTER: &str = "__unassigned__";
 pub const MAX_LOCATION_NAME_LEN: usize = 80;
@@ -536,6 +536,49 @@ impl Db {
         })
     }
 
+    /// Insert a book that has no number of its own, under the next free own number.
+    pub fn insert_book_with_own_number(&self, new: &NewBook) -> DbResult<Book> {
+        self.with_tx(|tx| {
+            let isbn13 = own_number(next_own_number_with(tx)?);
+            insert_book_with(
+                tx,
+                &NewBook {
+                    isbn13,
+                    ..new.clone()
+                },
+            )
+        })
+    }
+
+    /// Replace the numbers of these books with own ones, in the given order. Copies of one book keep
+    /// sharing a number. Unknown ids and books that already have an own number are left out.
+    pub fn give_own_numbers(&self, ids: &[i64]) -> DbResult<Vec<Book>> {
+        self.with_tx(|tx| {
+            let mut next = next_own_number_with(tx)?;
+            let mut given: HashMap<String, String> = HashMap::new();
+            let mut changed = Vec::new();
+            for &id in ids {
+                let Some(mut book) = get_book_with(tx, id)? else {
+                    continue;
+                };
+                if parse_own_number(&book.isbn13).is_some() {
+                    continue;
+                }
+                let number = given.entry(book.isbn13).or_insert_with(|| {
+                    next += 1;
+                    own_number(next - 1)
+                });
+                book.isbn13 = number.clone();
+                tx.execute(
+                    "UPDATE books SET isbn13 = ?1 WHERE id = ?2",
+                    &[book.isbn13.as_str().into(), id.into()],
+                )?;
+                changed.push(book);
+            }
+            Ok(changed)
+        })
+    }
+
     /// Insert books from a file, creating locations that do not exist yet. The library ends up
     /// with at least as many copies of each ISBN as the file lists, so importing a file twice
     /// changes nothing. Returns how many were inserted; the rest were already there.
@@ -993,6 +1036,14 @@ fn insert_location_with(tx: &mut Tx<'_>, cleaned: &str) -> DbResult<i64> {
     )
 }
 
+fn next_own_number_with(tx: &mut Tx<'_>) -> DbResult<u32> {
+    let mut highest = 0;
+    for row in &tx.query("SELECT isbn13 FROM books WHERE isbn13 LIKE 'HL-%'", &[])? {
+        highest = highest.max(parse_own_number(&row.text(0)?).unwrap_or(0));
+    }
+    Ok(highest + 1)
+}
+
 fn insert_book_with(tx: &mut Tx<'_>, new: &NewBook) -> DbResult<Book> {
     let authors = encode_list(&new.authors);
     let genres = encode_optional_list(&new.genres);
@@ -1393,6 +1444,44 @@ mod tests {
         };
         let page = db.list_books_page(&filters, sort, limit, offset).unwrap();
         (page.books, page.total)
+    }
+
+    #[test]
+    fn own_numbers_are_never_used_twice() {
+        let db = test_db();
+        let add = |number: &str| db.insert_book(&sample_new(number, number)).unwrap().id;
+        let (a, b, a_again, real) = (
+            add("66-999-95"),
+            add("66-999-96"),
+            add("66-999-95"),
+            add("9788055189376"),
+        );
+        let first = db
+            .insert_book_with_own_number(&sample_new("", "Bez čísla"))
+            .unwrap();
+        assert_eq!(first.isbn13, "HL-0001");
+        add("HL-0007");
+
+        let changed = db
+            .give_own_numbers(&[b, a, a_again, first.id, 999])
+            .unwrap();
+        let numbers: Vec<_> = changed
+            .iter()
+            .map(|book| (book.id, book.isbn13.as_str()))
+            .collect();
+        assert_eq!(
+            numbers,
+            [(b, "HL-0008"), (a, "HL-0009"), (a_again, "HL-0009")]
+        );
+        for book in &changed {
+            assert_eq!(db.get_book(book.id).unwrap().as_ref(), Some(book));
+        }
+        assert_eq!(db.get_book(real).unwrap().unwrap().isbn13, "9788055189376");
+        assert_eq!(db.list_books(Some("hl 8"), None).unwrap()[0].id, b);
+        let next = db
+            .insert_book_with_own_number(&sample_new("", "Ďalšia"))
+            .unwrap();
+        assert_eq!(next.isbn13, "HL-0010");
     }
 
     #[test]

@@ -40,6 +40,11 @@ static DETAIL_LINE: LazyLock<Selector> = LazyLock::new(|| selector(".bookRightDi
 static COVER_IMG: LazyLock<Selector> = LazyLock::new(|| selector(".coverDiv img"));
 static LINKS: LazyLock<Selector> = LazyLock::new(|| selector("a[href]"));
 
+static RESULT: LazyLock<Selector> = LazyLock::new(|| selector("p.new"));
+static RESULT_TITLE: LazyLock<Selector> = LazyLock::new(|| selector("a[type='book'][href]"));
+static RESULT_NOTE: LazyLock<Selector> = LazyLock::new(|| selector("span.pozn"));
+static RESULT_COVER: LazyLock<Selector> = LazyLock::new(|| selector("picture img[src]"));
+
 static BOOK_LINK: LazyLock<Regex> =
     LazyLock::new(|| regex(r"/prehled-knihy/([^/?#]+)-([0-9]+)(?:[/?#]|$)"));
 static ID_SUFFIX: LazyLock<Regex> = LazyLock::new(|| regex(r"-([0-9]+)/?$"));
@@ -52,6 +57,16 @@ static PUBLISHER_LANG: LazyLock<Regex> = LazyLock::new(|| regex(r"\(([A-Za-z]{2}
 static TOGGLE_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?is)\s*(?:\.{3}|…)?\s*cel[ýy]\s+text\s*$"));
 static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| regex(r"\s+"));
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResult {
+    /// Like `SearchLink::path`.
+    pub path: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub year: Option<String>,
+    pub cover: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchLink {
@@ -124,6 +139,44 @@ pub fn parse_search_links(html: &str) -> Vec<SearchLink> {
         }
     }
     links
+}
+
+/// The books on a search result page, without opening them.
+pub fn parse_search_results(html: &str) -> Vec<SearchResult> {
+    Html::parse_document(html)
+        .select(&RESULT)
+        .filter_map(|result| {
+            let link = result.select(&RESULT_TITLE).next()?;
+            let captures = BOOK_LINK.captures(link.value().attr("href")?)?;
+            // "2015, Marcel Ihnačák", "2008, Vráťa Ebr (p)" for a pseudonym
+            let note = result
+                .select(&RESULT_NOTE)
+                .next()
+                .map(element_text)
+                .unwrap_or_default();
+            let mut parts: Vec<String> = note
+                .split(',')
+                .map(|part| clean_text(part.trim().trim_end_matches("(p)")))
+                .filter(|part| !part.is_empty())
+                .collect();
+            let year = parts.first().and_then(|part| valid_year(part));
+            if year.is_some() {
+                parts.remove(0);
+            }
+            Some(SearchResult {
+                path: format!("/prehled-knihy/{}-{}", &captures[1], &captures[2]),
+                title: element_text(link),
+                authors: parts,
+                year,
+                cover: result
+                    .select(&RESULT_COVER)
+                    .next()
+                    .and_then(|img| img.value().attr("src"))
+                    .filter(|src| src.starts_with("https://"))
+                    .map(str::to_string),
+            })
+        })
+        .collect()
 }
 
 /// Whether an empty result page is the site's real search page rather than a block/error page.

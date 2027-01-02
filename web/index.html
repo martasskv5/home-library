@@ -213,6 +213,10 @@
                     Adding several books at once?
                 </button>
 
+                <button id="noNumberBtn" type="button" class="link-button" data-i18n="add.noNumber">
+                    The book has no ISBN or other number?
+                </button>
+
                 <div id="scannerPanel" class="scanner-panel" hidden>
                     <div id="scannerViewport" class="scanner-viewport">
                         <video id="nativeVideo" class="scanner-video" playsinline muted hidden></video>
@@ -267,7 +271,11 @@
                     </div>
 
                     <form id="manualForm" class="manual-form" hidden>
-                        <div class="manual-heading">
+                        <div id="manualNoNumber" class="manual-heading" hidden>
+                            <h3 data-i18n="manual.noNumberHeading">Book without a number</h3>
+                            <p class="hint" data-i18n="manual.noNumberHint"></p>
+                        </div>
+                        <div id="manualNotFound" class="manual-heading">
                             <h3 data-i18n="manual.heading">Not found in the metadata sources</h3>
                             <p class="hint">
                                 <span data-i18n="manual.hint">Check the ISBN, or enter the book details manually. ISBN:</span>
@@ -451,6 +459,7 @@
                 <ul id="againList" class="bulk-list"></ul>
                 <div class="bulk-footer">
                     <button id="againStartBtn" type="button" class="btn btn-primary" data-i18n="again.start">Look up all</button>
+                    <button id="ownNumbersBtn" type="button" class="btn btn-secondary" hidden></button>
                     <span id="againPending" class="hint"></span>
                 </div>
             </div>
